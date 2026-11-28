@@ -37,6 +37,9 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.37.2" date="2026-11-28">
+      <url>https://github.com/SSParzival/zap-fastest/releases/tag/v0.37.2</url>
+    </release>
     <release version="0.37.1" date="2026-11-27">
       <url>https://github.com/SSParzival/zap-fastest/releases/tag/v0.37.1</url>
     </release>
