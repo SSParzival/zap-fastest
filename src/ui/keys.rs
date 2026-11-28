@@ -532,6 +532,16 @@ pub(super) fn take_plain(input: &mut egui::InputState, key: Key) -> bool {
     taken
 }
 
+/// Whether the active preview shows a downloaded image that can be copied.
+fn preview_can_copy_image(app: &App, preview: &crate::image_preview::PreviewState) -> bool {
+    let is_video = preview
+        .chat()
+        .and_then(|chat| app.conversations.get(chat))
+        .and_then(|conversation| preview.message().and_then(|id| conversation.message(id)))
+        .is_some_and(|row| matches!(row.content, crate::model::Content::Video { .. }));
+    !is_video && preview.path().is_file() && crate::safety::can_preview_image(preview.path())
+}
+
 /// Handles keys while the image preview is open. No chat shortcut runs, and
 /// typing and clipboard input are swallowed; Left/Right browse photos, while
 /// Tab, Enter, Space and Up/Down stay for the preview's own controls.
@@ -542,8 +552,15 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::CloseImagePreview);
         }
         let copy_shortcut = input.consume_key(Modifiers::COMMAND, Key::C)
-            || input.consume_key(Modifiers::CTRL, Key::C);
-        if copy_shortcut && let Some(preview) = &app.image_preview {
+            || input.consume_key(Modifiers::CTRL, Key::C)
+            || input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Copy));
+        if copy_shortcut
+            && let Some(preview) = &app.image_preview
+            && preview_can_copy_image(app, preview)
+        {
             actions.push(Action::CopyImage(preview.path().to_owned()));
         }
         let mut event_actions = Vec::new();
@@ -1524,5 +1541,64 @@ mod tests {
             assert!(press(&mut app, &ctx, key, Modifiers::NONE));
             assert!(app.actions.is_empty());
         }
+    }
+
+    #[test]
+    fn preview_copy_shortcut_skips_videos_and_missing_files() {
+        let (root, mut app, ids) = app_with_chats(1);
+        let ctx = egui::Context::default();
+        let chat = ids[0].clone();
+        let photo = root.path().join("photo.png");
+        let clip = root.path().join("clip.mp4");
+        std::fs::write(&photo, b"png").unwrap();
+        std::fs::write(&clip, b"mp4").unwrap();
+
+        let mut video_row = crate::archive::tests::message(&chat, "vid-1", 1, false);
+        video_row.content = crate::model::Content::Video {
+            caption: None,
+            gif: false,
+            note: false,
+            seconds: Some(3),
+            media: crate::model::Media {
+                album: None,
+                mime: "video/mp4".into(),
+                size: 3,
+                width: None,
+                height: None,
+                path: Some(clip.clone()),
+                state: crate::model::MediaState::Idle,
+            },
+        };
+        app.conversations.insert(
+            chat.clone(),
+            crate::app::Conversation {
+                messages: vec![video_row],
+                ..Default::default()
+            },
+        );
+
+        // Video selected in preview: Ctrl+C must not dispatch CopyImage.
+        let mut preview =
+            crate::image_preview::PreviewState::in_conversation(clip.clone(), Some(chat.clone()));
+        preview.select_message("vid-1".into(), Some(clip));
+        app.image_preview = Some(preview);
+        press(&mut app, &ctx, Key::C, Modifiers::COMMAND);
+        assert!(app.actions.is_empty());
+
+        // Missing file in preview: Ctrl+C must not dispatch CopyImage.
+        app.image_preview = Some(crate::image_preview::PreviewState::in_conversation(
+            root.path().join("missing.png"),
+            Some(chat.clone()),
+        ));
+        press(&mut app, &ctx, Key::C, Modifiers::COMMAND);
+        assert!(app.actions.is_empty());
+
+        // Downloaded image in preview: Ctrl+C dispatches CopyImage.
+        app.image_preview = Some(crate::image_preview::PreviewState::in_conversation(
+            photo.clone(),
+            Some(chat),
+        ));
+        press(&mut app, &ctx, Key::C, Modifiers::COMMAND);
+        assert_eq!(app.actions, [Action::CopyImage(photo)]);
     }
 }

@@ -56,11 +56,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str) {
             app.actions.push(Action::RefreshGallery);
         }
     });
-    let listing = app
+    let listing = if app
         .gallery
         .listing
-        .take()
-        .filter(|listing| listing.chat == chat);
+        .as_ref()
+        .is_some_and(|listing| listing.chat == chat)
+    {
+        app.gallery.listing.take()
+    } else {
+        None
+    };
     let Some(listing) = listing else {
         if app.gallery.failed {
             ui.label(crate::i18n::gettext(
@@ -95,8 +100,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str) {
         egui::Layout::top_down(egui::Align::Min),
         |ui| match tab {
             MediaTab::Media => {
-                let uris: Vec<_> = listing.media.iter().map(|row| uri(app, row)).collect();
-                media_grid(app, ui, &listing, &uris, true);
+                media_grid(app, ui, &listing, true);
             }
             MediaTab::Docs => {
                 egui::ScrollArea::vertical()
@@ -250,13 +254,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str) {
 /// The chat's pictures and videos, newest first, in square cells as wide as
 /// the panel allows. Only the rows on screen are laid out, so only their
 /// thumbnails are decoded.
-fn media_grid(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    listing: &ChatMedia,
-    uris: &[String],
-    overlay: bool,
-) {
+fn media_grid(app: &mut App, ui: &mut egui::Ui, listing: &ChatMedia, overlay: bool) {
     let palette = app.palette;
     if listing.media.is_empty() {
         widgets::empty_state(
@@ -296,15 +294,7 @@ fn media_grid(
                         };
                         let (rect, response) =
                             ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
-                        media_cell(
-                            app,
-                            ui,
-                            rect,
-                            response,
-                            message,
-                            uris.get(index).map(String::as_str),
-                            overlay,
-                        );
+                        media_cell(app, ui, rect, response, message, overlay);
                     }
                 });
             }
@@ -319,7 +309,6 @@ fn media_cell(
     rect: Rect,
     response: egui::Response,
     message: &Message,
-    uri: Option<&str>,
     _overlay: bool,
 ) {
     let palette = app.palette;
@@ -344,7 +333,8 @@ fn media_cell(
         response.hovered(),
     );
     if ui.is_rect_visible(rect) && !hidden {
-        if !thumbnail(ui, &palette, rect, message, uri) {
+        let cell_uri = uri(app, message);
+        if !thumbnail(ui, &palette, rect, message, Some(&cell_uri)) {
             ui.painter().rect_filled(rect, 6.0, palette.surface);
             let icon = if video { Icon::Video } else { Icon::Image };
             theme::paint_icon(ui, icon, rect, 22.0, palette.dim);

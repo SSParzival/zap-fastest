@@ -984,6 +984,8 @@ const CONTAINED_THREADS: &[&str] = &[
     "animation-decode",
     "video-decode",
     "video-sound",
+    "video-stretch",
+    "voice-decode",
     "fit-pictures",
 ];
 
@@ -1689,11 +1691,15 @@ mod log_filter_tests {
         assert!(super::is_contained(Some("animation-decode")));
         assert!(super::is_contained(Some("video-decode")));
         assert!(super::is_contained(Some("video-sound")));
+        assert!(super::is_contained(Some("video-stretch")));
+        assert!(super::is_contained(Some("voice-decode")));
         assert!(super::is_contained(Some("fit-pictures")));
         assert!(!super::is_contained(Some("main")));
         assert!(!super::is_contained(Some("tokio-runtime-worker")));
         assert!(!super::is_contained(None));
         assert!(include_str!("animation.rs").contains(r#".name("animation-decode".into())"#));
         assert!(include_str!("video.rs").contains(r#".name("video-decode".into())"#));
+        assert!(include_str!("video.rs").contains(r#".name("video-stretch".into())"#));
+        assert!(include_str!("audio.rs").contains(r#".name("voice-decode".to_owned())"#));
     }
 }

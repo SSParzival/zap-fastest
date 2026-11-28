@@ -258,36 +258,49 @@ impl Stretching {
         let spawned = std::thread::Builder::new()
             .name("video-stretch".into())
             .spawn(move || {
-                let Some(track) = open() else {
-                    return;
-                };
-                let rate = rodio::Source::sample_rate(&track);
-                let channels = usize::from(rodio::Source::channels(&track).get());
-                // The stretch works on one channel: average them.
-                let mut mono = Vec::new();
-                let mut frame = Vec::with_capacity(channels);
-                for sample in track {
-                    frame.push(sample);
-                    if frame.len() == channels {
-                        mono.push(frame.iter().sum::<f32>() / channels as f32);
-                        frame.clear();
-                        if mono.len() % 65_536 == 0
-                            && thread_cancelled.load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            return;
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let Some(track) = open() else {
+                        return;
+                    };
+                    let rate = rodio::Source::sample_rate(&track);
+                    let channels = usize::from(rodio::Source::channels(&track).get());
+                    let max_samples = (u64::from(rate.get()) * crate::voice::LONGEST_CLIP_SECONDS)
+                        .min(usize::MAX as u64) as usize;
+                    // The stretch works on one channel: average them.
+                    let mut mono = Vec::new();
+                    let mut frame = Vec::with_capacity(channels);
+                    for sample in track {
+                        frame.push(sample);
+                        if frame.len() == channels {
+                            if mono.len() >= max_samples {
+                                return;
+                            }
+                            mono.push(frame.iter().sum::<f32>() / channels as f32);
+                            frame.clear();
+                            if mono.len() % 65_536 == 0
+                                && thread_cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                return;
+                            }
                         }
                     }
+                    if mono.is_empty()
+                        || thread_cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                    let Some(stretched) =
+                        crate::timestretch::speed_up_unless(&mono, factor, &thread_cancelled)
+                    else {
+                        return;
+                    };
+                    *thread_slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((stretched, rate));
+                    waker.wake();
+                }));
+                if outcome.is_err() {
+                    log::warn!("video sound speed-up stopped unexpectedly");
                 }
-                if mono.is_empty() || thread_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                let Some(stretched) =
-                    crate::timestretch::speed_up_unless(&mono, factor, &thread_cancelled)
-                else {
-                    return;
-                };
-                *thread_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((stretched, rate));
-                waker.wake();
             });
         if let Err(error) = spawned {
             log::warn!("could not speed up the video's sound: {error}");
@@ -454,7 +467,7 @@ struct AacTrack {
     next: u32,
     count: u32,
     decoder: symphonia::default::codecs::AacDecoder,
-    buffer: Option<symphonia::core::audio::SampleBuffer<f32>>,
+    buffer: Option<InterleavedBuffer>,
     /// The decoded packet being played, interleaved, and how far it got.
     pending: Vec<f32>,
     at: usize,
@@ -528,7 +541,8 @@ impl AacTrack {
             .copied()
             .unwrap_or(0);
         let early = timeline.ticks(from).saturating_sub(start);
-        let early_frames = early * u64::from(rate) / timeline.timescale;
+        let early_frames = (u128::from(early) * u128::from(rate) / u128::from(timeline.timescale))
+            .min(usize::MAX as u128) as usize;
         let mut sound = Self {
             track: track.track_id(),
             count: track.sample_count(),
@@ -548,14 +562,21 @@ impl AacTrack {
             return Err("no sound in the track".to_owned());
         }
         let channels = sound.channels.get();
-        sound.skip = early_frames as usize * usize::from(channels);
+        sound.skip = early_frames.saturating_mul(usize::from(channels));
         Ok(sound)
     }
 
     /// Drops the first `time` of sound, for a track that opened late.
     fn skip_ahead(&mut self, time: Duration) {
-        let frames = (time.as_secs_f64() * f64::from(self.rate.get())) as usize;
-        self.skip += frames * usize::from(self.channels.get());
+        let frames = (time.as_secs_f64() * f64::from(self.rate.get())).max(0.0);
+        let frames = if frames.is_finite() && frames < usize::MAX as f64 {
+            frames as usize
+        } else {
+            usize::MAX
+        };
+        self.skip = self
+            .skip
+            .saturating_add(frames.saturating_mul(usize::from(self.channels.get())));
     }
 
     /// Decodes the next packet into `pending`, skipping packets that do not
@@ -587,17 +608,13 @@ impl AacTrack {
                     return false;
                 }
             };
-            let channels = u16::try_from(decoded.spec().channels.count()).unwrap_or(0);
+            let spec = *decoded.spec();
+            let capacity = decoded.capacity();
+            let channels = u16::try_from(spec.channels.count()).unwrap_or(0);
             self.channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
-            let buffer = self.buffer.get_or_insert_with(|| {
-                symphonia::core::audio::SampleBuffer::new(
-                    decoded.capacity() as u64,
-                    *decoded.spec(),
-                )
-            });
-            buffer.copy_interleaved_ref(decoded);
+            let samples = copy_interleaved(&mut self.buffer, capacity, spec, decoded);
             self.pending.clear();
-            self.pending.extend_from_slice(buffer.samples());
+            self.pending.extend_from_slice(samples);
             self.at = 0;
             if !self.pending.is_empty() {
                 return true;
@@ -605,6 +622,36 @@ impl AacTrack {
         }
         false
     }
+}
+
+type InterleavedBuffer = (
+    usize,
+    symphonia::core::audio::SignalSpec,
+    symphonia::core::audio::SampleBuffer<f32>,
+);
+
+/// Copies `decoded` into a reusable interleaved buffer, reallocating whenever
+/// a later packet grows in capacity or changes channel/rate specification so
+/// `SampleBuffer::copy_interleaved_ref` can never panic on the audio thread.
+fn copy_interleaved<'a>(
+    slot: &'a mut Option<InterleavedBuffer>,
+    capacity: usize,
+    spec: symphonia::core::audio::SignalSpec,
+    decoded: symphonia::core::audio::AudioBufferRef<'_>,
+) -> &'a [f32] {
+    let reallocate = slot.as_ref().is_none_or(|(held_capacity, held_spec, _)| {
+        *held_capacity < capacity || *held_spec != spec
+    });
+    if reallocate {
+        *slot = Some((
+            capacity,
+            spec,
+            symphonia::core::audio::SampleBuffer::new(capacity as u64, spec),
+        ));
+    }
+    let (_, _, buffer) = slot.as_mut().expect("sample buffer initialized");
+    buffer.copy_interleaved_ref(decoded);
+    buffer.samples()
 }
 
 impl Iterator for AacTrack {
@@ -2359,5 +2406,33 @@ mod tests {
         let mut direct = sound_decoder(Path::new(SAMPLE), Duration::ZERO).unwrap();
         direct.skip_ahead(late);
         assert_eq!(direct.skip, initial_skip + expected_skip);
+    }
+
+    #[test]
+    fn interleaved_buffer_reallocates_when_aac_packets_grow_or_change_channels() {
+        use symphonia::core::audio::{AudioBuffer, AudioBufferRef, Channels, Signal, SignalSpec};
+
+        let mut slot = None;
+        let mono_spec = SignalSpec::new(48_000, Channels::FRONT_LEFT);
+        let mut small = AudioBuffer::<f32>::new(4, mono_spec);
+        small.render_silence(Some(4));
+        let first = copy_interleaved(
+            &mut slot,
+            small.capacity(),
+            mono_spec,
+            AudioBufferRef::F32(std::borrow::Cow::Borrowed(&small)),
+        );
+        assert_eq!(first.len(), 4);
+
+        let stereo_spec = SignalSpec::new(48_000, Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        let mut larger = AudioBuffer::<f32>::new(16, stereo_spec);
+        larger.render_silence(Some(16));
+        let second = copy_interleaved(
+            &mut slot,
+            larger.capacity(),
+            stereo_spec,
+            AudioBufferRef::F32(std::borrow::Cow::Borrowed(&larger)),
+        );
+        assert_eq!(second.len(), 32);
     }
 }

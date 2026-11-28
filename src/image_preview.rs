@@ -26,7 +26,7 @@ pub fn preview_action(key: Key, modifiers: Modifiers) -> Option<crate::model::Ac
         (true, Key::Plus) | (true, Key::Equals) => Some(crate::model::Action::ZoomImageIn),
         (true, Key::Minus) => Some(crate::model::Action::ZoomImageOut),
         (true, Key::Num0) => Some(crate::model::Action::FitImage),
-        (false, Key::Plus) | (false, Key::Equals) if !modifiers.any() => {
+        (false, Key::Plus) | (false, Key::Equals) if !modifiers.alt && !modifiers.mac_cmd => {
             Some(crate::model::Action::ZoomImageIn)
         }
         (false, Key::Minus) if !modifiers.any() => Some(crate::model::Action::ZoomImageOut),
@@ -280,14 +280,14 @@ impl PreviewState {
                     && image_path(message, cursor.slot) == Some(self.path())
             })
         });
+        let target_message = self
+            .cursor
+            .as_ref()
+            .map(|cursor| cursor.message.as_str())
+            .or(self.message.as_deref());
         let find = |same_message: bool| {
             messages.iter().enumerate().find_map(|(index, message)| {
-                if same_message
-                    && self
-                        .cursor
-                        .as_ref()
-                        .is_some_and(|cursor| cursor.message != message.id)
-                {
+                if same_message && target_message.is_some_and(|id| id != message.id) {
                     return None;
                 }
                 (0..image_slots(message))
@@ -343,6 +343,7 @@ impl PreviewState {
                 && available(path)
             {
                 self.path = path.to_owned();
+                self.message = Some(messages[index].id.clone());
                 self.cursor = Some(Cursor {
                     message: messages[index].id.clone(),
                     index,
@@ -914,5 +915,37 @@ mod tests {
             zoom_pixels(vec2(1000.0, 800.0), vec2(2000.0, 1600.0), 2.0, fitted),
             None
         );
+    }
+
+    #[test]
+    fn navigation_updates_selected_message_and_anchors_duplicate_paths_by_message() {
+        let messages = vec![
+            photo("first", "same.png"),
+            photo("middle", "middle.png"),
+            photo("second", "same.png"),
+            photo("after", "after.png"),
+        ];
+        let mut preview = PreviewState::in_conversation(PathBuf::new(), Some("fixture".into()));
+        preview.select_message("second".into(), Some(PathBuf::from("same.png")));
+        preview.navigate_with(&messages, true, |_| true);
+        assert_eq!(preview.message(), Some("after"));
+        assert_eq!(preview.path(), Path::new("after.png"));
+        preview.navigate_with(&messages, false, |_| true);
+        assert_eq!(preview.message(), Some("second"));
+        assert_eq!(preview.path(), Path::new("same.png"));
+    }
+
+    #[test]
+    fn shifted_plus_without_ctrl_zooms_in_on_us_layouts() {
+        assert_eq!(
+            preview_action(Key::Plus, Modifiers::SHIFT),
+            Some(crate::model::Action::ZoomImageIn)
+        );
+        assert_eq!(
+            preview_action(Key::Equals, Modifiers::SHIFT),
+            Some(crate::model::Action::ZoomImageIn)
+        );
+        assert_eq!(preview_action(Key::Plus, Modifiers::ALT), None);
+        assert_eq!(preview_action(Key::Equals, Modifiers::ALT), None);
     }
 }

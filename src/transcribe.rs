@@ -47,6 +47,29 @@ pub struct Completed {
 #[derive(Default)]
 struct Engine {
     context: Option<WhisperContext>,
+    /// Verified model file currently loaded in `context`.
+    loaded_path: Option<PathBuf>,
+}
+
+/// Removes a staged partial download if installation returns early on error.
+struct PartialCleanup(Option<PathBuf>);
+
+impl PartialCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartialCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn engine() -> &'static Mutex<Engine> {
@@ -80,6 +103,7 @@ fn ensure_model(directory: &Path, progress: &mut impl FnMut(Progress)) -> Result
 
     let partial = directory.join(format!("{MODEL_FILE}.download"));
     let _ = std::fs::remove_file(&partial);
+    let mut partial_cleanup = PartialCleanup::new(partial.clone());
     let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30 * 60));
     if let Some(proxy) = crate::proxy::reqwest_proxy() {
         builder = builder.proxy(proxy);
@@ -119,8 +143,6 @@ fn ensure_model(directory: &Path, progress: &mut impl FnMut(Progress)) -> Result
         }
         total += read as u64;
         if total > MAX_MODEL_BYTES {
-            drop(file);
-            let _ = std::fs::remove_file(&partial);
             return Err("The Whisper model download was unexpectedly large".to_owned());
         }
         hash.update(&buffer[..read]);
@@ -140,10 +162,10 @@ fn ensure_model(directory: &Path, progress: &mut impl FnMut(Progress)) -> Result
     file.flush()
         .and_then(|()| file.sync_all())
         .map_err(|error| format!("Could not finish saving the Whisper model: {error}"))?;
+    drop(file);
 
     let digest = hex_digest(hash.finalize());
     if digest != MODEL_SHA256 {
-        let _ = std::fs::remove_file(&partial);
         return Err("The downloaded Whisper model failed its integrity check".to_owned());
     }
     progress(Progress::InstallingModel);
@@ -153,10 +175,25 @@ fn ensure_model(directory: &Path, progress: &mut impl FnMut(Progress)) -> Result
     }
     std::fs::rename(&partial, &target)
         .map_err(|error| format!("Could not install the Whisper model: {error}"))?;
+    partial_cleanup.disarm();
     for legacy in LEGACY_MODEL_FILES {
         let _ = std::fs::remove_file(directory.join(legacy));
     }
     Ok(target)
+}
+
+/// Downsamples 48 kHz WhatsApp Opus audio to Whisper's 16 kHz input.
+fn downsample_48k_to_16k(samples: &[f32]) -> Result<Vec<f32>, String> {
+    // Averaging each exact group of three is a small low-pass filter as well as resampling.
+    let (frames, _) = samples.as_chunks::<3>();
+    let downsampled: Vec<f32> = frames
+        .iter()
+        .map(|frame| (frame[0] + frame[1] + frame[2]) / 3.0)
+        .collect();
+    if downsampled.is_empty() {
+        return Err("The voice message contains no audio".to_owned());
+    }
+    Ok(downsampled)
 }
 
 /// Transcribes a WhatsApp OGG/Opus voice message with multilingual Whisper.
@@ -174,22 +211,24 @@ pub fn transcribe_with_progress(
     let mut engine = engine()
         .lock()
         .map_err(|_| "The Whisper engine could not be started".to_owned())?;
-    let model = ensure_model(model_directory, &mut progress)?;
+    let target = model_path(model_directory);
+    let model = if engine.context.is_some()
+        && engine.loaded_path.as_deref() == Some(target.as_path())
+        && target.is_file()
+    {
+        // Reuse the already-verified, already-loaded model instead of hashing 1.6 GB again.
+        target
+    } else {
+        engine.context = None;
+        engine.loaded_path = None;
+        ensure_model(model_directory, &mut progress)?
+    };
     let bytes = std::fs::read(recording)
         .map_err(|error| format!("Could not read the voice message: {error}"))?;
     let source_sha256 = sha256_bytes(&bytes);
     let samples = crate::voice::decode(&bytes)
         .map_err(|error| format!("Could not decode the voice message: {error}"))?;
-    if samples.is_empty() {
-        return Err("The voice message contains no audio".to_owned());
-    }
-    // WhatsApp Opus is 48 kHz and Whisper expects 16 kHz. Averaging each
-    // exact group of three is a small low-pass filter as well as resampling.
-    let (frames, _) = samples.as_chunks::<3>();
-    let samples: Vec<f32> = frames
-        .iter()
-        .map(|frame| (frame[0] + frame[1] + frame[2]) / 3.0)
-        .collect();
+    let samples = downsample_48k_to_16k(&samples)?;
 
     if engine.context.is_none() {
         progress(Progress::LoadingModel);
@@ -202,12 +241,13 @@ pub fn transcribe_with_progress(
             )
             .map_err(|error| format!("Could not load the Whisper model: {error}"))?,
         );
+        engine.loaded_path = Some(model);
     }
     progress(Progress::Transcribing);
     let mut state = engine
         .context
         .as_ref()
-        .expect("the Whisper context was installed above")
+        .ok_or_else(|| "The Whisper engine could not be started".to_owned())?
         .create_state()
         .map_err(|error| format!("Could not start Whisper: {error}"))?;
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -299,6 +339,34 @@ mod tests {
         if expected >= 10 {
             assert!(inference_threads() > 4);
         }
+    }
+
+    #[test]
+    fn partial_model_downloads_are_cleaned_up_unless_disarmed() {
+        let directory = tempfile::tempdir().unwrap();
+        let failed = directory.path().join("failed.download");
+        std::fs::write(&failed, b"partial").unwrap();
+        {
+            let _guard = PartialCleanup::new(failed.clone());
+        }
+        assert!(!failed.exists(), "partial file removed on drop");
+
+        let installed = directory.path().join("installed.bin");
+        std::fs::write(&installed, b"complete").unwrap();
+        {
+            let mut guard = PartialCleanup::new(installed.clone());
+            guard.disarm();
+        }
+        assert!(installed.exists(), "disarmed guard preserves file");
+    }
+
+    #[test]
+    fn downsampling_rejects_clips_shorter_than_one_16khz_sample() {
+        assert!(downsample_48k_to_16k(&[]).is_err());
+        assert!(downsample_48k_to_16k(&[0.25, 0.5]).is_err());
+        let samples = downsample_48k_to_16k(&[0.3, 0.6, 0.9, 1.0]).unwrap();
+        assert_eq!(samples.len(), 1);
+        assert!((samples[0] - 0.6).abs() < 1e-6);
     }
 
     /// Manual end-to-end probe with a real model and WhatsApp-style OGG:

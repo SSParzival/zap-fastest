@@ -678,7 +678,11 @@ impl Player {
         let spawned = std::thread::Builder::new()
             .name("voice-decode".to_owned())
             .spawn(move || {
-                let result = decode_file(&path);
+                // Convert decoder panics to load errors so malformed audio
+                // never aborts the process.
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_file(&path)))
+                        .unwrap_or_else(|_| Err("Could not decode the audio".to_owned()));
                 *thread_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
                 waker.wake();
             });
@@ -754,14 +758,26 @@ fn sample_offset(position: Duration, factor: f32, length: usize) -> usize {
 }
 
 /// Decodes a file to mono 48 kHz samples. OGG/Opus uses `voice`; other
-/// supported formats use rodio.
+/// supported formats stream through rodio without buffering the whole file.
 fn decode_file(path: &Path) -> Result<Vec<f32>, String> {
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("Could not read the audio: {error}"))?;
-    if bytes.starts_with(b"OggS")
-        && let Ok(samples) = voice::decode(&bytes)
-    {
-        return Ok(samples);
+    use std::io::Read as _;
+    let mut magic = [0u8; 4];
+    let is_ogg = {
+        let mut file = std::fs::File::open(path)
+            .map_err(|error| format!("Could not read the audio: {error}"))?;
+        file.read_exact(&mut magic).is_ok() && &magic == b"OggS"
+    };
+    if is_ogg {
+        let size = std::fs::metadata(path)
+            .map_err(|error| format!("Could not read the audio: {error}"))?
+            .len();
+        if size <= crate::model::ATTACHMENT_DOWNLOAD_LIMIT {
+            let bytes = std::fs::read(path)
+                .map_err(|error| format!("Could not read the audio: {error}"))?;
+            if let Ok(samples) = voice::decode(&bytes) {
+                return Ok(samples);
+            }
+        }
     }
     let file =
         std::fs::File::open(path).map_err(|error| format!("Could not read the audio: {error}"))?;
@@ -1666,5 +1682,23 @@ mod tests {
         let seconds = samples.len() as f64 / f64::from(voice::RATE);
         assert!((0.4..0.7).contains(&seconds), "{seconds}");
         assert!(samples.iter().any(|sample| sample.abs() > 0.05));
+    }
+
+    #[test]
+    fn decode_file_decodes_ogg_opus_and_rejects_corrupt_streams_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let tone: Vec<f32> = (0..voice::RATE / 4)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / voice::RATE as f32).sin() * 0.4)
+            .collect();
+        let ogg_path = dir.path().join("note.ogg");
+        std::fs::write(&ogg_path, voice::encode(&tone).unwrap()).unwrap();
+        let decoded = decode_file(&ogg_path).expect("decodes OGG/Opus");
+        assert!(decoded.len() >= voice::RATE as usize / 5);
+
+        let corrupt = dir.path().join("corrupt.ogg");
+        std::fs::write(&corrupt, b"OggS\x00not-really-ogg-or-vorbis").unwrap();
+        assert!(decode_file(&corrupt).is_err());
+
+        assert!(decode_file(&dir.path().join("missing.mp3")).is_err());
     }
 }

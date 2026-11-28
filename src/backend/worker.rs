@@ -10799,18 +10799,32 @@ impl Worker {
         if card.is_none() && explicit && self.sticker_downloads.contains(&key) {
             self.sticker_clicked.insert(key);
         }
+        if self.downloads.contains(&(chat.clone(), id.clone(), card)) {
+            return;
+        }
         if self.downloads.len() >= 8 {
+            let error = "Too many downloads. Try again after a transfer finishes.".to_owned();
+            if card.is_none()
+                && self
+                    .pending_transcriptions
+                    .remove(&(chat.clone(), id.clone()))
+            {
+                self.transcriptions.remove(&(chat.clone(), id.clone()));
+                self.emit(Event::Transcribed {
+                    chat: chat.clone(),
+                    message: id.clone(),
+                    text: Err(error.clone()),
+                });
+            }
             self.emit(Event::Media {
                 chat,
                 message: id,
                 card,
-                result: Err("Too many downloads. Try again after a transfer finishes.".into()),
+                result: Err(error),
             });
             return;
         }
-        if !self.downloads.insert((chat.clone(), id.clone(), card)) {
-            return;
-        }
+        self.downloads.insert((chat.clone(), id.clone(), card));
         if automatic_export {
             self.automatic_media_exports.insert((
                 chat.clone(),
@@ -11103,7 +11117,14 @@ impl Worker {
             if let Some((copy, _)) = &hd {
                 deadline += attachment_deadline(copy.file_length());
             }
-            control.progress(0);
+            let hd_control = hd
+                .as_ref()
+                .map(|(copy, _)| control.with_total(copy.file_length()));
+            if let Some(hd_control) = &hd_control {
+                hd_control.progress(0);
+            } else {
+                control.progress(0);
+            }
             let result = control
                 .run(deadline, async {
                     let _permit = slots
@@ -11111,7 +11132,7 @@ impl Worker {
                         .await
                         .map_err(|_| "Download cancelled".to_owned())?;
                     control.check().map_err(|error| error.to_string())?;
-                    if let Some((copy, hd_mime)) = &hd {
+                    if let (Some((copy, hd_mime)), Some(hd_control)) = (&hd, &hd_control) {
                         let hd_path = media_path(
                             &dir,
                             &chat,
@@ -11119,8 +11140,14 @@ impl Worker {
                             hd_mime,
                             None,
                         );
-                        match transfers::download(&client, &**copy, &dir, &hd_path, control.clone())
-                            .await
+                        match transfers::download(
+                            &client,
+                            &**copy,
+                            &dir,
+                            &hd_path,
+                            hd_control.clone(),
+                        )
+                        .await
                         {
                             Ok(hd_path) => {
                                 if path != hd_path && in_cache {
@@ -11129,9 +11156,13 @@ impl Worker {
                                 return Ok(hd_path);
                             }
                             Err(error) => {
+                                if control.cancelled() {
+                                    return Err("Download cancelled".to_owned());
+                                }
                                 log::info!(
                                     "an HD copy did not download ({error}); using the standard one"
                                 );
+                                control.progress(0);
                             }
                         }
                     }
@@ -11463,7 +11494,7 @@ impl Worker {
                 .pending_transcriptions
                 .remove(&(chat.clone(), id.clone()));
         self.downloads.remove(&(chat.clone(), id.clone(), card));
-        self.automatic_media_exports.remove(&(
+        let automatic = self.automatic_media_exports.remove(&(
             chat.clone(),
             id.clone(),
             card.map_or(-1, |card| card as i64),
@@ -11504,9 +11535,6 @@ impl Worker {
             let background = self
                 .background_media
                 .contains(&(chat.clone(), id.clone(), job.card));
-            let automatic =
-                self.automatic_media_exports
-                    .remove(&(chat.clone(), id.clone(), job.card));
             let export = if background || automatic {
                 self.managed_export_destination(&job)
             } else {
@@ -11638,14 +11666,17 @@ impl Worker {
         let waker = self.waker.clone();
         let models = self.dirs.transcription_model_dir();
         tokio::task::spawn_blocking(move || {
-            let result = crate::transcribe::transcribe_with_progress(&models, &path, |progress| {
-                let _ = events.send(Event::TranscriptionProgress {
-                    chat: chat.clone(),
-                    message: id.clone(),
-                    progress,
-                });
-                waker.wake();
-            });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::transcribe::transcribe_with_progress(&models, &path, |progress| {
+                    let _ = events.send(Event::TranscriptionProgress {
+                        chat: chat.clone(),
+                        message: id.clone(),
+                        progress,
+                    });
+                    waker.wake();
+                })
+            }))
+            .unwrap_or_else(|_| Err("Could not transcribe the voice message".to_owned()));
             let _ = commands.send(Command::TranscriptionResult {
                 chat,
                 message: id,
@@ -27316,6 +27347,124 @@ mod lottie_sticker_tests {
         assert!(
             worker.archive.pending_reads().unwrap().is_empty(),
             "nothing pending stays queued"
+        );
+    }
+
+    #[test]
+    fn automatic_foreground_download_queues_managed_export() {
+        let (mut worker, _events, _inbox, _wa) = offline_worker("me@s.whatsapp.net");
+        let chat = "fixture@s.whatsapp.net";
+        worker.privacy_ready = true;
+        let export_root = tempfile::tempdir().unwrap();
+        worker.download_folder = Some(export_root.path().to_path_buf());
+        worker.automatic_exports = crate::settings::AutomaticExportPolicy {
+            enabled: true,
+            since: Some(0),
+            ..Default::default()
+        };
+        worker.archive.ensure_chat(chat, "Synthetic").unwrap();
+        let raw = {
+            let mut proto = wa::Message::default();
+            proto.image_message = MessageField::some({
+                let mut proto = wa::message::ImageMessage::default();
+                proto.mimetype = Some("image/jpeg".into());
+                proto.file_length = Some(4);
+                proto
+            });
+            proto
+        };
+        let mut row = crate::archive::tests::message(chat, "auto-photo", 100, false);
+        row.content = classify(&raw).unwrap();
+        worker
+            .archive
+            .insert_message(&row, Some(&raw.encode_to_vec()))
+            .unwrap();
+        let cached = worker.dirs.media_cache_dir().join("auto-photo.jpg");
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, b"jpeg").unwrap();
+
+        worker
+            .automatic_media_exports
+            .insert((chat.into(), "auto-photo".into(), -1));
+        worker.downloaded(chat.into(), "auto-photo".into(), None, Ok(cached));
+
+        let exports = worker.archive.due_managed_exports(1).unwrap();
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].job.chat, chat);
+        assert_eq!(exports[0].job.id, "auto-photo");
+        assert_eq!(exports[0].job.card, -1);
+    }
+
+    #[test]
+    fn transcription_clears_pending_state_when_download_queue_is_full() {
+        let (mut worker, events, _inbox, _wa) = offline_worker("me@s.whatsapp.net");
+        let chat = "fixture@s.whatsapp.net";
+        worker.privacy_ready = true;
+        worker.archive.ensure_chat(chat, "Synthetic").unwrap();
+        let mut row = crate::archive::tests::message(chat, "voice-1", 100, false);
+        row.content = Content::Audio {
+            voice_note: true,
+            seconds: Some(3),
+            waveform: Vec::new(),
+            media: crate::model::Media {
+                album: None,
+                mime: "audio/ogg".into(),
+                size: 16,
+                width: None,
+                height: None,
+                path: None,
+                state: crate::model::MediaState::Idle,
+            },
+        };
+        worker.archive.insert_message(&row, None).unwrap();
+
+        // Fill all 8 download slots with other transfers.
+        for n in 0..8 {
+            worker
+                .downloads
+                .insert((chat.into(), format!("other-{n}"), None));
+        }
+
+        worker.transcribe(chat.into(), "voice-1".into());
+        assert!(
+            worker.transcriptions.is_empty(),
+            "rejected download must not leave transcription permanently wedged"
+        );
+        assert!(worker.pending_transcriptions.is_empty());
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert!(emitted.iter().any(|event| matches!(
+            event,
+            Event::Transcribed {
+                chat: c,
+                message: m,
+                text: Err(_),
+            } if c == chat && m == "voice-1"
+        )));
+
+        // If the voice message itself is already one of the 8 active downloads,
+        // requesting a transcript must wait for it instead of failing.
+        worker
+            .downloads
+            .remove(&(chat.into(), "other-0".into(), None));
+        worker
+            .downloads
+            .insert((chat.into(), "voice-1".into(), None));
+        worker.transcribe(chat.into(), "voice-1".into());
+        assert!(
+            worker
+                .transcriptions
+                .contains(&(chat.into(), "voice-1".into()))
+        );
+        assert!(
+            worker
+                .pending_transcriptions
+                .contains(&(chat.into(), "voice-1".into()))
+        );
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert!(
+            !emitted
+                .iter()
+                .any(|event| matches!(event, Event::Transcribed { text: Err(_), .. }))
         );
     }
 }

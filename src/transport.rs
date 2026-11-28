@@ -119,12 +119,12 @@ where
     let (answers, mut answered) =
         tokio::sync::mpsc::channel::<(A, std::io::Result<T>)>(addrs.len().max(1));
     let open = Arc::new(open);
-    let mut remaining = addrs.into_iter();
+    let mut remaining = addrs.into_iter().peekable();
     let mut running = Attempts::default();
     let mut failures: Vec<String> = Vec::new();
     let mut last_kind = std::io::ErrorKind::Other;
     let mut in_flight = 0usize;
-    let mut exhausted = false;
+    let mut exhausted = remaining.peek().is_none();
     let mut next_start = tokio::time::Instant::now();
 
     loop {
@@ -134,6 +134,7 @@ where
                 break;
             };
             in_flight += 1;
+            exhausted = remaining.peek().is_none();
             next_start = tokio::time::Instant::now() + head_start;
             let answers = answers.clone();
             let open = Arc::clone(&open);
@@ -167,7 +168,7 @@ where
                 // answer can still arrive.
                 None => in_flight = 0,
             },
-            _ = tokio::time::sleep_until(next_start) => {}
+            _ = tokio::time::sleep_until(next_start), if !exhausted => {}
         }
     }
 }
@@ -362,5 +363,62 @@ mod tests {
         assert!(message.contains(&first.to_string()), "{message}");
         assert!(message.contains(&second.to_string()), "{message}");
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_slow_attempts_does_not_spin_once_every_address_has_started() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountWake(Arc<AtomicUsize>);
+        impl std::task::Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let head_start = Duration::from_millis(20);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let rx = Arc::new(tokio::sync::Mutex::new(Some(rx)));
+        let mut dial_future = Box::pin(race(vec![v6(1), v4(2)], head_start, move |addr| {
+            let rx = Arc::clone(&rx);
+            async move {
+                if addr == v4(2) {
+                    if let Some(receiver) = rx.lock().await.take() {
+                        let _ = receiver.await;
+                    }
+                    Ok(addr)
+                } else {
+                    std::future::pending().await
+                }
+            }
+        }));
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let waker = std::task::Waker::from(Arc::new(CountWake(Arc::clone(&wakes))));
+        let mut context = std::task::Context::from_waker(&waker);
+
+        assert!(dial_future.as_mut().poll(&mut context).is_pending());
+        // Wait past `head_start` so the second and last address starts.
+        tokio::time::sleep(head_start * 2).await;
+        assert!(dial_future.as_mut().poll(&mut context).is_pending());
+
+        // With no remaining addresses, waiting longer must not wake the dial loop.
+        let before = wakes.load(Ordering::Relaxed);
+        tokio::time::sleep(head_start * 4).await;
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            before,
+            "exhausted dial loop woke on an expired timer"
+        );
+        assert!(dial_future.as_mut().poll(&mut context).is_pending());
+        assert_eq!(wakes.load(Ordering::Relaxed), before);
+
+        let _ = tx.send(());
+        let (value, addr) = dial_future.await.unwrap();
+        assert_eq!((value, addr), (v4(2), v4(2)));
     }
 }

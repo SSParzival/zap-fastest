@@ -528,15 +528,25 @@ fn decode_at(path: &Path, limit: usize, side: u32) -> Option<Decoded> {
 
 /// Decodes animated GIF with the `image` crate.
 fn decode_image(path: &Path, extension: &str, limit: usize, side: u32) -> Option<Decoded> {
-    use image::AnimationDecoder;
+    use image::{AnimationDecoder, ImageDecoder};
     if extension != "gif" {
         return decode_webp(path, limit, side);
     }
+    if std::fs::metadata(path)
+        .ok()
+        .is_none_or(|meta| meta.len() > crate::model::ATTACHMENT_DOWNLOAD_LIMIT)
+    {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file);
-    let frames = image::codecs::gif::GifDecoder::new(reader)
-        .ok()?
-        .into_frames();
+    let mut decoder = image::codecs::gif::GifDecoder::new(reader).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    decoder.set_limits(limits).ok()?;
+    let frames = decoder.into_frames();
     let mut decoded = Vec::new();
     for frame in frames.take(limit) {
         let frame = frame.ok()?;
@@ -551,10 +561,19 @@ fn decode_image(path: &Path, extension: &str, limit: usize, side: u32) -> Option
 /// Decodes animated WebP with libwebp. It returns complete canvas frames,
 /// unlike the `image` decoder, which did not apply frame disposal correctly.
 fn decode_webp(path: &Path, limit: usize, side: u32) -> Option<Decoded> {
+    if std::fs::metadata(path)
+        .ok()
+        .is_none_or(|meta| meta.len() > crate::model::ATTACHMENT_DOWNLOAD_LIMIT)
+    {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     let announced = webp_moves(&bytes);
     let decoder = webp_animation::Decoder::new(&bytes).ok()?;
     let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
     let mut decoded = Vec::new();
     let mut previous = 0i64;
     // A second frame tells an animation from a still, even for a poster.
@@ -670,7 +689,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
         let Ok(Some(sample)) = mp4.read_sample(track_id, sample_id) else {
             break;
         };
-        times.push(sample.start_time as i64 + i64::from(sample.rendering_offset));
+        times.push((sample.start_time as i64).saturating_add(i64::from(sample.rendering_offset)));
         annex_b.clear();
         avcc_to_annex_b(&mut annex_b, &sample.bytes);
         if let Ok(Some(yuv)) = decoder.decode(&annex_b)
@@ -695,20 +714,22 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
     }
     times.sort_unstable();
     let delay = |ticks: i64| {
-        Duration::from_millis(
-            (u64::try_from(ticks.max(0)).unwrap_or(0) * 1000 / timescale).clamp(20, 1000),
-        )
+        let millis = (u128::from(u64::try_from(ticks.max(0)).unwrap_or(0)) * 1000
+            / u128::from(timescale))
+        .clamp(20, 1000) as u64;
+        Duration::from_millis(millis)
     };
     let mut frames = Vec::with_capacity(images.len());
     for (index, image) in images.into_iter().enumerate() {
-        let delay = if let Some(next) = times.get(index + 1) {
-            delay(next - times[index])
-        } else if truncated {
-            frames
+        let delay = match (times.get(index), times.get(index + 1)) {
+            (Some(&current), Some(&next)) => delay(next.saturating_sub(current)),
+            _ if truncated => frames
                 .last()
-                .map_or(Duration::from_millis(20), |(_, delay)| *delay)
-        } else {
-            delay(end - (times[index] - shift))
+                .map_or(Duration::from_millis(20), |(_, delay)| *delay),
+            (Some(&current), None) => delay(end.saturating_sub(current.saturating_sub(shift))),
+            _ => frames
+                .last()
+                .map_or(Duration::from_millis(20), |(_, delay)| *delay),
         };
         frames.push((image, delay));
     }
@@ -1957,6 +1978,18 @@ mod tests {
         assert_eq!(held.len(), MAX_DECODERS);
         assert!(DecodeSlot::take(start + Duration::from_secs(1)).is_none());
         assert!(DecodeSlot::take(start + DECODE_DEADLINE).is_some());
+    }
+
+    #[test]
+    fn crafted_oversized_gif_header_is_rejected_without_allocating_canvas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.gif");
+        // GIF89a header declaring 65535x65535 logical screen.
+        let mut gif = b"GIF89a\xff\xff\xff\xff\x80\x00\x00".to_vec();
+        gif.extend_from_slice(&[0u8; 6]); // 2-entry global color table
+        gif.push(0x3B); // trailer
+        std::fs::write(&path, &gif).unwrap();
+        assert!(decode_image(&path, "gif", 1, MAX_WIDTH).is_none());
     }
 }
 

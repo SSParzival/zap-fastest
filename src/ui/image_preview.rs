@@ -21,19 +21,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .as_ref()
         .is_some_and(|row| matches!(row.content, Content::Video { .. }));
     // The motion photo this picture belongs to, when it is one.
-    let motion = app.open_chat.as_ref().and_then(|chat| {
-        let messages = &app.conversations.get(chat)?.messages;
-        messages.iter().find_map(|message| match &message.content {
-            Content::Image {
-                media,
-                motion: Some(motion),
-                ..
-            } if media.path.as_deref() == Some(preview.path()) => {
-                Some((chat.clone(), message.id.clone(), motion.clone()))
-            }
-            _ => None,
-        })
-    });
+    let motion = preview
+        .chat()
+        .or(app.open_chat.as_deref())
+        .and_then(|chat| {
+            let messages = &app.conversations.get(chat)?.messages;
+            messages.iter().find_map(|message| match &message.content {
+                Content::Image {
+                    media,
+                    motion: Some(motion),
+                    ..
+                } if media.path.as_deref() == Some(preview.path()) => {
+                    Some((chat.to_owned(), message.id.clone(), motion.clone()))
+                }
+                _ => None,
+            })
+        });
     let frame = Frame::new()
         .fill(palette.overlay)
         .stroke(Stroke::new(1.0, palette.outline))
@@ -546,12 +549,15 @@ fn field_panels(stage: Rect, drawn: Rect) -> [Rect; 4] {
 
 /// Thumbnails use only archive previews, never full attachment decoding.
 fn strip(app: &mut App, ui: &mut egui::Ui, preview: &crate::image_preview::PreviewState) {
-    let listing = app
+    if app
         .gallery
         .listing
-        .take()
-        .filter(|listing| Some(listing.chat.as_str()) == preview.chat());
-    let Some(listing) = listing else {
+        .as_ref()
+        .is_none_or(|listing| Some(listing.chat.as_str()) != preview.chat())
+    {
+        return;
+    }
+    let Some(listing) = app.gallery.listing.take() else {
         return;
     };
     egui::ScrollArea::horizontal()
@@ -1173,6 +1179,31 @@ mod tests {
             field_panels(stage, stage)
                 .iter()
                 .all(|panel| panel.area() == 0.0)
+        );
+    }
+
+    #[test]
+    fn strip_preserves_gallery_listing_of_another_chat() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::AppDirs::under(root.path());
+        let (mut app, _) = App::headless(dirs, crate::settings::Settings::default());
+        app.gallery.listing = Some(crate::model::ChatMedia {
+            chat: "chat-a".into(),
+            ..Default::default()
+        });
+        let preview = crate::image_preview::PreviewState::in_conversation(
+            std::path::PathBuf::from("photo.png"),
+            Some("chat-b".into()),
+        );
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            strip(&mut app, ui, &preview);
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            app.gallery.listing.as_ref().map(|l| l.chat.as_str()),
+            Some("chat-a"),
+            "mismatched preview must not discard another chat's gallery listing"
         );
     }
 }

@@ -232,6 +232,14 @@ impl Control {
         self.motion = true;
         self
     }
+    /// Clones this transfer control with a different expected byte length,
+    /// sharing cancellation and token identity (for an HD copy whose size
+    /// differs from the standard copy).
+    pub fn with_total(&self, total: Option<u64>) -> Self {
+        let mut next = self.clone();
+        next.total = total;
+        next
+    }
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -497,6 +505,36 @@ mod tests {
         assert_eq!(
             writer.file.as_ref().unwrap().metadata().unwrap().len(),
             ATTACHMENT_DOWNLOAD_LIMIT + 4
+        );
+    }
+
+    #[test]
+    fn with_total_uses_hd_expected_size_while_sharing_cancellation() {
+        let (_directory, mut writer, mut receiver) = writer(100);
+        let hd_control = writer.control.with_total(Some(250));
+        assert_eq!(hd_control.token, writer.control.token);
+        assert_eq!(hd_control.total, Some(250));
+        assert_eq!(writer.control.total, Some(100));
+        hd_control.progress(50);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::TransferProgress {
+                token: 42,
+                bytes: 50,
+                total: Some(250),
+                ..
+            })
+        ));
+        writer.control.cancel();
+        assert!(hd_control.cancelled());
+        assert_eq!(
+            hd_control.check().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        writer.control = hd_control;
+        assert_eq!(
+            writer.write(&[1]).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
         );
     }
 }

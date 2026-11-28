@@ -4,6 +4,7 @@
 //! quotes, `* ` lists, links, phone numbers, email addresses, and named
 //! `@mentions`. Emoji go through [`crate::emoji`].
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -438,16 +439,48 @@ fn is_triple_backtick(chars: &[char], at: usize) -> bool {
     at + 2 < chars.len() && chars[at] == '`' && chars[at + 1] == '`' && chars[at + 2] == '`'
 }
 
+/// How many times looking for markers and addresses may read through a line,
+/// plus a floor that lines of a few hundred characters never reach.
+const SCAN_PASSES: usize = 64;
+const SCAN_FLOOR: usize = 64 * 1024;
+
+/// What looking for markers and addresses may still read on one line (or,
+/// for addresses, one span). Ordinary text stays far below it. Without it a
+/// crafted line of markers opened inside another (`_x *a *a … x_`) or of
+/// address fragments (`a.a.a…`, `a@a@a…`) was read again from each of its
+/// characters, every frame it was drawn: seconds per frame at WhatsApp's
+/// 65,536 characters. Once it is spent, the rest of the line's markers and
+/// addresses are left as typed.
+struct Budget(Cell<usize>);
+
+impl Budget {
+    fn for_len(len: usize) -> Self {
+        Self(Cell::new(
+            len.saturating_mul(SCAN_PASSES).saturating_add(SCAN_FLOOR),
+        ))
+    }
+
+    /// Takes `cost` from what is left, and says whether anything was left.
+    fn spend(&self, cost: usize) -> bool {
+        let left = self.0.get();
+        self.0.set(left.saturating_sub(cost));
+        left > 0
+    }
+}
+
 /// Precomputed inline monospace and link candidates for one line so `inline()`
 /// and `has_closer()` stay linear even with many unmatched markers.
 struct LineIndex {
     mono: Vec<Option<(usize, usize, usize)>>,
     link_raw_end: Vec<usize>,
+    /// Shared by the link scan here and `has_closer()`.
+    budget: Budget,
 }
 
 impl LineIndex {
     fn build(line: &str, chars: &[char], byte_offsets: &[usize]) -> Self {
         let len = chars.len();
+        let budget = Budget::for_len(line.len());
         let mut mono = vec![None; len];
         let mut no_triple_close = false;
         let mut no_single_close = false;
@@ -542,6 +575,9 @@ impl LineIndex {
             if at_boundary && chars[i].is_ascii_alphanumeric() {
                 let start_byte = byte_offsets[i];
                 let limit_byte = next_delim[i].min(next_mono[i]);
+                if !budget.spend(limit_byte - start_byte) {
+                    break;
+                }
                 let chunk = &line[start_byte..limit_byte];
                 let maybe_scheme = starts_with_link_scheme(chunk);
                 let email_limit = next_bracket_or_delim[i].min(limit_byte);
@@ -577,7 +613,11 @@ impl LineIndex {
             i += 1;
         }
 
-        Self { mono, link_raw_end }
+        Self {
+            mono,
+            link_raw_end,
+            budget,
+        }
     }
 
     fn link_end_at(
@@ -631,11 +671,17 @@ fn has_closer(
 ) -> bool {
     let mut j = from;
     while j < chars.len() {
+        // Once the line's budget is spent, the marker stays literal.
+        if !index.budget.spend(1) {
+            return false;
+        }
         if let Some((_, _, after)) = index.mono[j] {
             j = after;
             continue;
         }
         if let Some(end) = index.link_end_at(line, byte_offsets, j, open_markers) {
+            // Trimming the address read it through.
+            index.budget.spend(end.saturating_sub(j));
             j = end;
             continue;
         }
@@ -664,6 +710,7 @@ fn link_and_mention(span: Span, mentions: &[Mention]) -> Vec<Span> {
     // number from any start inside it; scanning it again from each start made
     // a line of `(((...` quadratic.
     let mut no_phone_until = 0;
+    let budget = Budget::for_len(text.len());
     while i < text.len() {
         if !text.is_char_boundary(i) {
             i += 1;
@@ -729,7 +776,7 @@ fn link_and_mention(span: Span, mentions: &[Mention]) -> Vec<Span> {
             }
             // Links start with a letter or digit. Skip punctuation runs.
             if bytes[i].is_ascii_alphanumeric()
-                && let Some((end, url)) = link_at(text, i)
+                && let Some((end, url)) = link_at(text, i, &budget)
             {
                 push_plain(&mut out, &span, &text[plain_start..i]);
                 out.push(Span {
@@ -972,9 +1019,14 @@ fn classify_link_token(
     None
 }
 
-/// Parses a web or email address at `at` and returns its end and target.
-fn link_at(text: &str, at: usize) -> Option<(usize, String)> {
+/// Parses a web or email address at `at` and returns its end and target,
+/// unless the span's `budget` is spent.
+fn link_at(text: &str, at: usize, budget: &Budget) -> Option<(usize, String)> {
+    if !budget.spend(1) {
+        return None;
+    }
     let raw_end = link_token_end(text, at);
+    budget.spend(raw_end - at);
     let (end, scheme) = classify_link_token(text, at, raw_end, [false; 3])?;
     let token = &text[at..end];
     let target = match scheme {
@@ -1498,6 +1550,46 @@ mod tests {
         assert_eq!(plain("*a *b", &[]), "*a *b");
         assert_eq!(plain("*a* b", &[]), "a b");
         assert_eq!(plain("_a_ ~b~", &[]), "a b");
+    }
+
+    /// A marker opened inside another and runs of address fragments were read
+    /// again from each character: one line of WhatsApp's 65,536 characters
+    /// took seconds, every frame it was drawn.
+    #[test]
+    fn crafted_lines_of_nested_markers_or_address_fragments_parse_in_moments() {
+        const LONG: usize = 100_000;
+        let fill = |unit: &str| unit.repeat(LONG / unit.len());
+        let nested = format!("_x {} x_", fill("*a "));
+        let started = std::time::Instant::now();
+        assert_eq!(plain(&nested, &[]), nested[1..nested.len() - 1]);
+        assert!(
+            parse(&nested, &[])
+                .iter()
+                .all(|span| span.italic && !span.bold)
+        );
+        for unit in ["a.", "a@", "a/", "a:", "a-.", "a_b."] {
+            let text = fill(unit);
+            assert_eq!(plain(&text, &[]), text, "{unit}");
+            assert!(links(&text).is_empty(), "{unit}");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The cap on scanning leaves long ordinary lines alone.
+    #[test]
+    fn long_ordinary_lines_keep_every_link_and_marker() {
+        let addresses: String = (0..3_000)
+            .map(|n| format!("see https://example.com/{n}, "))
+            .collect();
+        assert_eq!(links(&addresses).len(), 3_000);
+        let emphasis = format!("_x {} x_", "*b* ".repeat(5_000));
+        let spans = parse(&emphasis, &[]);
+        assert_eq!(spans.iter().filter(|span| span.bold).count(), 5_000);
+        assert!(spans.iter().all(|span| span.italic));
     }
 }
 

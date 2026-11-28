@@ -1951,6 +1951,10 @@ impl App {
         self.recording = None;
         self.image_preview = None;
         self.sticker_view = None;
+        self.sticker_draft = None;
+        self.picture_edit = None;
+        self.picture_applying = None;
+        self.composer_preview = None;
         self.video_expanded = false;
     }
 
@@ -15583,6 +15587,40 @@ mod tests {
             app.open_chat, None,
             "the first account's chat is not restored"
         );
+    }
+
+    #[test]
+    fn switching_accounts_clears_transient_editors_and_previews() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _commands) = two_accounts(directory.path());
+        let ctx = egui::Context::default();
+        app.picture_edit = Some(crate::model::PictureEdit::new(
+            0,
+            crate::model::PictureSource::File(std::path::PathBuf::from("photo.png")),
+            100,
+            100,
+        ));
+        app.sticker_draft = Some(crate::model::StickerDraft {
+            source: std::path::PathBuf::from("sticker.png"),
+            width: 100,
+            height: 100,
+            transparent: false,
+            crop: crate::model::StickerCrop::centered(100, 100),
+            keep_transparent: false,
+            emojis: String::new(),
+        });
+        app.composer_preview = Some(ComposerPreview {
+            account: AccountId::parse("1").unwrap(),
+            chat: "chat".into(),
+            url: "https://example.com".into(),
+            state: LinkPreviewState::Loading,
+        });
+
+        app.apply(Action::SwitchAccount(AccountId::parse("2").unwrap()), &ctx);
+        assert!(app.picture_edit.is_none());
+        assert!(app.picture_applying.is_none());
+        assert!(app.sticker_draft.is_none());
+        assert!(app.composer_preview.is_none());
     }
 
     #[test]
