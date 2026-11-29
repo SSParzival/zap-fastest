@@ -1,7 +1,7 @@
 title: ZapFastest
-zapfast_version: "0.33.0"
-release_asset_prefix: zap-faster
-release_app_name: Zap Faster
+zapfast_version: "0.37.2"
+release_asset_prefix: zap-fastest
+release_app_name: ZapFastest
 description: A fast, lightweight WhatsApp app for Linux, macOS, and Windows.
 lang: en-US
 timezone: Europe/Berlin
