@@ -12302,6 +12302,17 @@ impl Worker {
             }
         }
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
+            // Saved offline, the deletion goes out on the next connection
+            // (`retry_message_removals`) instead of being lost.
+            if let Some(account) = self.me_pn.as_deref()
+                && Self::jid_of(&chat).is_some()
+                && self
+                    .archive
+                    .queue_message_removal(account, &chat, &id)
+                    .is_err()
+            {
+                log::warn!("could not save an offline deletion for later");
+            }
             self.emit(Event::Error(
                 "Connect to WhatsApp to delete this message".to_owned(),
             ));
@@ -12446,9 +12457,18 @@ impl Worker {
             ));
             return;
         };
+        self.in_one_commit(|worker| worker.remove_accepted(&account, &aliases, id));
+    }
+
+    /// Saves the acceptance and removes every alias's copy in one commit. The
+    /// acceptance is a savepoint of its own, so it stays saved for recovery
+    /// when the removal fails. The window hears of the removal before the
+    /// slower check of which cached files no other message uses, which reads
+    /// every message.
+    fn remove_accepted(&mut self, account: &str, aliases: &[String], id: &str) {
         if self
             .archive
-            .confirm_message_removal(&account, &aliases, id)
+            .confirm_message_removal(account, aliases, id)
             .is_err()
         {
             self.emit(Event::Error(
@@ -12458,28 +12478,31 @@ impl Worker {
         }
         let files = self
             .archive
-            .files_only_in(&aliases, id)
+            .message_files(aliases, id)
             .unwrap_or_else(|error| {
                 // Keeping the files is the safe side: another message may use them.
                 log::warn!("could not list a deleted message's cached files: {error}");
                 Vec::new()
             });
-        match self.archive.delete_message_aliases(&aliases, id) {
-            Ok(_) => {
-                self.drop_cached_media(&files);
-                for chat in aliases {
-                    self.emit(Event::MessageDeleted {
-                        chat: chat.clone(),
-                        id: id.to_owned(),
-                    });
-                    self.emit_chat(&chat);
-                }
-            }
-            Err(_) => self.emit(Event::Error(
+        if self.archive.delete_message_aliases(aliases, id).is_err() {
+            self.emit(Event::Error(
                 "WhatsApp accepted the deletion, but ZapFastest could not remove its copy. Local cleanup is saved for restart or reconnect".to_owned(),
-            )),
-
+            ));
+            return;
         }
+        for chat in aliases {
+            self.emit(Event::MessageDeleted {
+                chat: chat.clone(),
+                id: id.to_owned(),
+            });
+            self.emit_chat(chat);
+        }
+        // With the message gone, a file still in use belongs to another one.
+        let unused: Vec<_> = files
+            .into_iter()
+            .filter(|file| matches!(self.archive.file_in_use(file), Ok(false)))
+            .collect();
+        self.drop_cached_media(&unused);
     }
 
     /// Starts one operation per message, with a token that is never reused

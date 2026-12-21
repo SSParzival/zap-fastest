@@ -2918,13 +2918,8 @@ impl Archive {
     /// phone-number and privacy-id aliases) that no other message uses. Read
     /// before the message is deleted or revoked, so its files can go too.
     pub fn files_only_in(&self, chats: &[String], id: &str) -> Result<Vec<PathBuf>> {
+        let files = self.message_files(chats, id)?;
         let chats = serde_json::to_string(chats).unwrap_or_default();
-        let mut files = self.cached_media(
-            "m.id = ?2 AND m.chat IN (SELECT value FROM json_each(?1))",
-            params![chats, id],
-        )?;
-        files.sort();
-        files.dedup();
         let mut only = Vec::new();
         for file in files {
             if !self.file_used_outside(&chats, id, &file)? {
@@ -2932,6 +2927,19 @@ impl Archive {
             }
         }
         Ok(only)
+    }
+
+    /// Attachment paths of message `id` in any of `chats`, read by key. Unlike
+    /// `files_only_in` it does not check every other message for them.
+    pub fn message_files(&self, chats: &[String], id: &str) -> Result<Vec<PathBuf>> {
+        let chats = serde_json::to_string(chats).unwrap_or_default();
+        let mut files = self.cached_media(
+            "m.id = ?2 AND m.chat IN (SELECT value FROM json_each(?1))",
+            params![chats, id],
+        )?;
+        files.sort();
+        files.dedup();
+        Ok(files)
     }
 
     /// Whether any message points at `file`, such as a forward made here of

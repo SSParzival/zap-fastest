@@ -11137,9 +11137,9 @@ mod tests {
                 );
             } else {
                 assert_eq!(
-                    app.conversations[&chat].messages.len(),
+                    app.conversations[&chat].deleting.len(),
                     3,
-                    "local removal waits for WhatsApp acknowledgement"
+                    "rows leave the view but stay pending for WhatsApp acknowledgement"
                 );
             }
             if !for_everyone {
@@ -11531,7 +11531,7 @@ mod tests {
                     );
                 }
                 assert!(
-                    app.conversations[&chat].message("local-menu").is_some(),
+                    app.conversations[&chat].deleting.contains_key("local-menu"),
                     "wait for backend-confirmed local deletion"
                 );
                 assert!(
@@ -12711,8 +12711,12 @@ mod tests {
                 );
             } else {
                 assert!(
-                    row.is_some(),
-                    "{page}: the message waits for sync acceptance"
+                    row.is_none()
+                        && app
+                            .conversations
+                            .values()
+                            .any(|conversation| conversation.deleting.contains_key(message)),
+                    "{page}: the message leaves the view and waits for sync acceptance"
                 );
                 assert!(
                     !std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
@@ -12788,7 +12792,10 @@ mod tests {
                     "{page}: original content stays in its own chat until deletion succeeds"
                 );
             } else {
-                assert!(row.is_some(), "{page}: the message waits in its own chat");
+                assert!(
+                    row.is_none() && app.conversations[own_chat].deleting.contains_key(message),
+                    "{page}: the message waits hidden in its own chat"
+                );
                 assert!(
                     !std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
                         command,

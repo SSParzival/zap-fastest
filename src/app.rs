@@ -226,6 +226,9 @@ pub struct Conversation {
     /// transcript can keep it where the reader was looking when the page
     /// lands rather than jumping up to the new rows above it.
     pub(crate) keep_place: Option<String>,
+    /// Messages taken out of view while their deletion for me waits out the
+    /// undo grace and WhatsApp's answer, by id, to put back on an undo.
+    pub(crate) deleting: HashMap<String, Message>,
 }
 
 /// A keyboard scroll the message list eases through, one instant step per
@@ -294,6 +297,11 @@ impl Conversation {
             .map(|(index, message)| (message.id.clone(), index))
             .collect();
         for message in incoming {
+            // A row whose deletion is pending stays out of view.
+            if let Some(hidden) = self.deleting.get_mut(&message.id) {
+                *hidden = message;
+                continue;
+            }
             match positions.get(&message.id) {
                 Some(&index) => {
                     let existing = &mut self.messages[index];
@@ -323,6 +331,23 @@ impl Conversation {
             self.messages.rotate_right(added);
         }
         self.sort();
+    }
+
+    /// Takes a message out of view at once while its deletion is pending, so
+    /// deleting feels instant; the archive keeps it until WhatsApp accepts.
+    fn hide_deleting(&mut self, id: &str) {
+        if let Some(index) = self.messages.iter().position(|row| row.id == id) {
+            let row = self.messages.remove(index);
+            self.deleting.insert(id.to_owned(), row);
+        }
+    }
+
+    /// Puts a message whose deletion was undone or never sent back in place.
+    fn restore_deleting(&mut self, id: &str) {
+        if let Some(row) = self.deleting.remove(id) {
+            self.messages.push(row);
+            self.sort();
+        }
     }
 
     /// Chat order: by time, with messages waiting to send last.
@@ -4658,6 +4683,7 @@ impl App {
                 }
                 if let Some(conversation) = self.conversations.get_mut(&chat) {
                     conversation.messages.retain(|message| message.id != id);
+                    conversation.deleting.remove(&id);
                     conversation.transcripts.remove(&id);
                     conversation.transcribing.remove(&id);
                     conversation.transcription_progress.remove(&id);
@@ -8784,8 +8810,12 @@ impl App {
                 self.backend.send(Command::Revoke { chat, id });
             }
             Action::DeleteForMe { chat, id } => {
-                // The message stays until WhatsApp accepts the deletion.
-                // `Event::MessageDeleted` removes it and prunes the selection.
+                // The row leaves the view now; the archive keeps it until
+                // WhatsApp accepts the deletion, and an undo puts it back.
+                // `Event::MessageDeleted` drops it and prunes the selection.
+                if let Some(conversation) = self.conversations.get_mut(&chat) {
+                    conversation.hide_deleting(&id);
+                }
                 self.schedule_undo(
                     crate::undo::Operation::DeleteMessage { chat, id },
                     "Deletion scheduled",
@@ -10731,6 +10761,9 @@ impl App {
             return;
         };
         self.toasts.retain(|toast| toast.undo != Some(token));
+        if let crate::undo::Operation::DeleteMessage { chat, id } = &pending.operation {
+            self.restore_deleting(&pending.account, chat, id);
+        }
         if let crate::undo::Operation::ArchiveChat {
             chat,
             before,
@@ -10747,6 +10780,18 @@ impl App {
         }
     }
 
+    /// Shows again a message whose pending deletion will not be sent.
+    fn restore_deleting(&mut self, account: &AccountId, chat: &str, id: &str) {
+        if let Some(conversation) = self
+            .accounts
+            .iter_mut()
+            .find(|known| &known.id == account)
+            .and_then(|known| known.conversations.get_mut(chat))
+        {
+            conversation.restore_deleting(id);
+        }
+    }
+
     fn flush_undo(&mut self, now: Instant, ctx: &egui::Context) {
         for pending in self.undo.due(now) {
             self.toasts
@@ -10759,6 +10804,9 @@ impl App {
                 continue;
             };
             if matches!(account.link, LinkStatus::LoggedOut) {
+                if let crate::undo::Operation::DeleteMessage { chat, id } = &pending.operation {
+                    self.restore_deleting(&pending.account, chat, id);
+                }
                 continue;
             }
             match pending.operation {
@@ -20550,6 +20598,44 @@ mod tests {
                 "an unsent or in-flight message must not silently disappear"
             );
         }
+    }
+
+    /// Deleting for me hides the row at once, keeps history from bringing it
+    /// back while pending, and an undo restores it in chat order.
+    #[test]
+    fn delete_for_me_hides_at_once_and_undo_restores_in_order() {
+        let mut app = app();
+        let chat = "fixture@s.whatsapp.net";
+        let rows = || {
+            vec![
+                message(chat, "first", 100),
+                message(chat, "gone", 200),
+                message(chat, "last", 300),
+            ]
+        };
+        app.conversations
+            .entry(chat.into())
+            .or_default()
+            .merge(rows(), false);
+        app.apply(
+            Action::DeleteForMe {
+                chat: chat.into(),
+                id: "gone".into(),
+            },
+            &egui::Context::default(),
+        );
+        assert!(app.conversations[chat].message("gone").is_none());
+        app.conversations.get_mut(chat).unwrap().merge(rows(), true);
+        assert!(app.conversations[chat].message("gone").is_none());
+        let token = app.toasts.last().unwrap().undo.unwrap();
+        app.undo_toast(token);
+        let ids: Vec<_> = app.conversations[chat]
+            .messages
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(ids, ["first", "gone", "last"]);
+        assert!(app.conversations[chat].deleting.is_empty());
     }
 
     /// D2: a message waiting for a rate-limit cooldown stays at the bottom,
