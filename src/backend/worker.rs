@@ -1006,7 +1006,7 @@ pub async fn run(
             command = inbox.recv() => {
                 match command {
                     Some(Command::Shutdown) | None => break,
-                    Some(command) => worker.handle_command(command).await,
+                    Some(command) => worker.handle_command_batch(command, &mut inbox).await,
                 }
             }
             Some(event) = wa_events.recv() => {
@@ -1102,6 +1102,54 @@ const EVENT_BATCH: usize = 500;
 const EVENT_BATCH_TIME: Duration = Duration::from_millis(250);
 
 impl Worker {
+    /// Handles one command, batching bursts of queued delete commands into one
+    /// archive commit so multi-message deletions and concurrent WhatsApp
+    /// deletion confirmations avoid per-message WAL fsyncs.
+    async fn handle_command_batch(
+        &mut self,
+        first: Command,
+        inbox: &mut mpsc::UnboundedReceiver<Command>,
+    ) {
+        let is_delete_cmd = |cmd: &Command| {
+            matches!(
+                cmd,
+                Command::DeleteLocal { .. } | Command::MessageDeletedForMe { .. }
+            )
+        };
+        if !is_delete_cmd(&first) || inbox.is_empty() {
+            self.handle_command(first).await;
+            return;
+        }
+        let batched = self.open_batch();
+        let started = Instant::now();
+        self.handle_command(first).await;
+        for _ in 1..EVENT_BATCH {
+            if started.elapsed() >= EVENT_BATCH_TIME {
+                break;
+            }
+            match inbox.try_recv() {
+                Ok(Command::Shutdown) => {
+                    self.close_batch(batched);
+                    // Re-deliver shutdown through the normal channel? We are
+                    // exiting after finishing this batch; break cleanly by
+                    // setting a flag or re-queuing on self.commands.
+                    let _ = self.commands.send(Command::Shutdown);
+                    return;
+                }
+                Ok(cmd) if is_delete_cmd(&cmd) => {
+                    self.handle_command(cmd).await;
+                }
+                Ok(other) => {
+                    self.close_batch(batched);
+                    self.handle_command(other).await;
+                    return;
+                }
+                Err(_) => break,
+            }
+        }
+        self.close_batch(batched);
+    }
+
     /// Handles `first` and the events already waiting behind it, up to
     /// `EVENT_BATCH` or `EVENT_BATCH_TIME`, with their archive writes
     /// committed together.
@@ -5798,6 +5846,9 @@ impl Worker {
     /// Applies the phone's read and the reactions that arrived before this
     /// message was filed. Returns whether the phone had read it.
     fn settle_early_events(&mut self, chat: &str, id: &str) -> bool {
+        if !self.early.has_pending(chat, id) {
+            return false;
+        }
         let Some(Some(message)) = self.history_write(self.archive.message(chat, id)) else {
             return false;
         };
@@ -6201,8 +6252,12 @@ impl Worker {
             .flatten()
             .unwrap_or(message);
         self.polish(&mut stored);
-        // Notify only for live incoming messages, not history replay.
-        let incoming = (unread && !self.syncing).then(|| stored.clone());
+        // Every live incoming message reaches the interface, read or not, so
+        // its sender's typing state ends; only an unread one outside the
+        // history's quiet window notifies. A message delayed in that window
+        // still ends the dots.
+        let notify = unread && !self.syncing;
+        let incoming = (is_new && !stored.from_me).then(|| stored.clone());
         self.emit(Event::Messages {
             chat: chat.clone(),
             messages: vec![stored],
@@ -6214,6 +6269,7 @@ impl Worker {
             self.emit(Event::Incoming {
                 chat,
                 message: Box::new(message),
+                notify,
             });
         }
     }
@@ -6762,8 +6818,7 @@ impl Worker {
                     if let Some(contact) = named {
                         let _ = self.history_write(self.archive.upsert_contact(&contact));
                         self.emit(Event::Contacts(vec![contact]));
-                    }
-                    if let Some(contact) = self.contacts.get(&id) {
+                    } else if let Some(contact) = self.contacts.get(&id) {
                         self.history_write(self.archive.upsert_contact(contact));
                     }
                     self.chat_name(&id, None)
@@ -6812,12 +6867,12 @@ impl Worker {
         }
         // An archived group's members and settings are asked for when it is
         // opened, not for every archived group the phone sends.
-        let archived_now = self
-            .archive
-            .chat(&id)
-            .ok()
-            .flatten()
-            .is_some_and(|row| row.archived);
+        let archived_now = if metadata || existing.is_none() {
+            chat.archived
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|row| row.archived))
+        } else {
+            existing.as_ref().is_some_and(|row| row.archived)
+        };
         if ChatKind::from_id(&id) == ChatKind::Group && !archived_now {
             self.request_group_info(&id, false);
         }
@@ -6829,6 +6884,25 @@ impl Worker {
         let mut secrets = HashMap::new();
         let mut sealed = 0;
         let mut unopened = 0;
+        // Load the chat's deletion barriers once instead of querying per message.
+        let removed_ids = match self.archive.all_removed_message_ids(&id) {
+            Ok(ids) => Some(ids),
+            Err(_) => {
+                self.history_storage_ok.set(false);
+                log::warn!("could not read a chat's deletion state");
+                None
+            }
+        };
+        // On a brand-new chat with no prior messages, skip per-message archive
+        // lookups except for duplicate ids within the same chunk.
+        let chat_had_messages =
+            existing.is_some() || self.archive.has_messages(&id).unwrap_or(true);
+        let mut seen_in_chat: HashSet<String> = if chat_had_messages {
+            HashSet::new()
+        } else {
+            HashSet::with_capacity(chat.messages.len())
+        };
+        let mut max_timestamp: Option<i64> = None;
         // The chunk's own secrets first: an encrypted edit may come
         // before the original it was made with.
         for message in &chat.messages {
@@ -6841,12 +6915,16 @@ impl Worker {
             }
         }
         for mut message in chat.messages {
+            let is_removed = match &removed_ids {
+                Some(ids) => ids.contains(&message.id),
+                None => true,
+            };
             if let Some(starred) = message.starred
-                && !self.message_was_removed(&id, &message.id)
+                && !is_removed
             {
                 let _ = self.history_write(self.archive.history_star(&id, &message.id, starred));
             }
-            if self.message_was_removed(&id, &message.id) {
+            if is_removed {
                 removed += 1;
                 continue;
             }
@@ -6975,7 +7053,10 @@ impl Worker {
             let mut existed = false;
             let mut live_location_changed = false;
             let mut status_advanced = false;
-            if let Some(Some(existing)) = self.history_write(self.archive.message(&id, &row.id)) {
+            let check_existing = chat_had_messages || !seen_in_chat.insert(row.id.clone());
+            if check_existing
+                && let Some(Some(existing)) = self.history_write(self.archive.message(&id, &row.id))
+            {
                 existed = true;
                 status_advanced = existing.status < row.status;
                 row.content.keep_local_paths(&existing.content);
@@ -6995,14 +7076,17 @@ impl Worker {
                     (Content::LiveLocation { .. }, Content::LiveLocation { .. })
                 ) && existing.content != row.content;
             }
-            if let Err(error) = self
-                .archive
-                .insert_message(&row, (!keep_raw).then_some(raw.as_slice()))
-            {
+            if let Err(error) = self.archive.insert_history_message(
+                &row,
+                (!keep_raw).then_some(raw.as_slice()),
+                !existed,
+            ) {
                 failed += 1;
                 self.history_storage_ok.set(false);
                 log::warn!("could not store a history message: {error}");
             } else {
+                max_timestamp =
+                    Some(max_timestamp.map_or(row.timestamp, |prev| prev.max(row.timestamp)));
                 if live_location_changed || status_advanced {
                     self.emit_message(&id, &row.id);
                 }
@@ -7029,6 +7113,9 @@ impl Worker {
                 }
                 self.emit_message(&id, &row.id);
             }
+        }
+        if let Some(ts) = max_timestamp {
+            let _ = self.history_write(self.archive.touch_activity(&id, ts));
         }
         if !metadata && self.pending_older.contains_key(&id) {
             log::info!(
@@ -24554,8 +24641,45 @@ mod receipt_tests {
         assert!(
             !events
                 .try_iter()
-                .any(|event| matches!(event, Event::Incoming { .. }))
+                .any(|event| matches!(event, Event::Incoming { notify: true, .. })),
+            "a late message does not notify"
         );
+    }
+
+    /// A message the phone already read still reaches the interface, without
+    /// notifying, so its sender's typing state ends.
+    #[test]
+    fn a_read_message_still_ends_its_senders_typing_state() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.store_message(own_message("reply", 200), None, None);
+        while events.try_recv().is_ok() {}
+        worker.store_message(incoming("late", 150), None, None);
+        let notifies: Vec<bool> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Incoming { notify, .. } => Some(notify),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notifies, vec![false], "read on the phone: no notification");
+    }
+
+    /// A live message during history sync is still an arrival: it ends the
+    /// sender's typing state, while the quiet window keeps it from notifying.
+    #[test]
+    fn a_message_during_history_sync_still_ends_its_senders_typing_state() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.set_syncing(true);
+        while events.try_recv().is_ok() {}
+        worker.store_message(incoming("live", 300), None, None);
+        let notifies: Vec<bool> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Incoming { notify, .. } => Some(notify),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notifies, vec![false], "the history window stays quiet");
     }
 
     #[test]

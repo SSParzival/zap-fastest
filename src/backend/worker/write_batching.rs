@@ -401,3 +401,38 @@ async fn queued_events_commit_together_up_to_the_batch_limit() {
         );
     }
 }
+
+/// Bursts of queued `Command::MessageDeletedForMe` commands commit together in
+/// one archive batch instead of one commit per message.
+#[tokio::test]
+async fn queued_delete_commands_commit_together() {
+    let (mut worker, _events) = test_worker();
+    let chat = "491500000001@s.whatsapp.net";
+    let (sender, mut inbox) = mpsc::unbounded_channel();
+    for i in 0..25 {
+        sender
+            .send(Command::MessageDeletedForMe {
+                generation: worker.privacy_generation,
+                chat: chat.to_owned(),
+                id: format!("DEL{i}"),
+                outcome: MessageRemovalOutcome::Accepted,
+            })
+            .unwrap();
+    }
+    let first = inbox.recv().await.unwrap();
+    worker.handle_command_batch(first, &mut inbox).await;
+    assert!(!worker.archive.in_batch_for_test(), "the batch committed");
+    assert!(
+        inbox.is_empty(),
+        "all 25 queued deletes drained in one batch"
+    );
+    for i in 0..25 {
+        assert!(
+            worker
+                .archive
+                .message_removed(chat, &format!("DEL{i}"))
+                .unwrap(),
+            "deletion {i} persisted"
+        );
+    }
+}

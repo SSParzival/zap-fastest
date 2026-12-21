@@ -13,6 +13,7 @@ pub mod backdrop;
 pub mod backend;
 pub mod bidi;
 pub mod blocking;
+pub mod bounded_image;
 pub mod call_audio;
 mod call_codec;
 mod call_processing;
@@ -35,6 +36,7 @@ pub mod geo;
 pub mod i18n;
 pub mod image_cache;
 pub mod image_preview;
+pub mod ime;
 pub mod local_avatars;
 pub mod lottie;
 #[cfg(target_os = "macos")]

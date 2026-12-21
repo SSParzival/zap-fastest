@@ -82,18 +82,25 @@ impl Archive {
         ) {
             return Ok(false);
         }
-        self.connection.execute(
-            "INSERT INTO group_receipts (chat, id, recipient, status, delivered_at, read_at, played_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(chat, id, recipient) DO UPDATE SET
-                status = MAX(status, excluded.status),
-                delivered_at = COALESCE(MIN(delivered_at, excluded.delivered_at), delivered_at, excluded.delivered_at),
-                read_at = COALESCE(MIN(read_at, excluded.read_at), read_at, excluded.read_at),
-                played_at = COALESCE(MIN(played_at, excluded.played_at), played_at, excluded.played_at)",
-            params![chat, id, recipient, status_rank(status), at,
+        self.connection
+            .prepare_cached(
+                "INSERT INTO group_receipts (chat, id, recipient, status, delivered_at, read_at, played_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(chat, id, recipient) DO UPDATE SET
+                    status = MAX(status, excluded.status),
+                    delivered_at = COALESCE(MIN(delivered_at, excluded.delivered_at), delivered_at, excluded.delivered_at),
+                    read_at = COALESCE(MIN(read_at, excluded.read_at), read_at, excluded.read_at),
+                    played_at = COALESCE(MIN(played_at, excluded.played_at), played_at, excluded.played_at)",
+            )?
+            .execute(params![
+                chat,
+                id,
+                recipient,
+                status_rank(status),
+                at,
                 (status >= Delivery::Read).then_some(at),
-                (status == Delivery::Played).then_some(at)],
-        )?;
+                (status == Delivery::Played).then_some(at)
+            ])?;
         Ok(true)
     }
 
@@ -119,11 +126,11 @@ impl Archive {
 
     /// Whether the audience of a group message was saved.
     pub fn has_group_audience(&self, chat: &str, id: &str) -> Result<bool> {
-        self.connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM group_receipts WHERE chat = ?1 AND id = ?2 AND expected = 1)",
-            params![chat, id],
-            |row| row.get(0),
-        )
+        self.connection
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM group_receipts WHERE chat = ?1 AND id = ?2 AND expected = 1)",
+            )?
+            .query_row(params![chat, id], |row| row.get(0))
     }
 
     /// Moves a group message's ticks to its least advanced saved recipient.

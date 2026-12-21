@@ -81,6 +81,8 @@ struct Entry {
     /// them once the texture is uploaded, so this is what says a later draw
     /// has to register them again.
     registered: bool,
+    /// Decoded pixel bytes, once a decoder reported them.
+    bytes: Option<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -143,6 +145,7 @@ pub fn include(ctx: &egui::Context, uri: impl Into<String>, bytes: &[u8]) {
                 Entry {
                     frame,
                     registered: true,
+                    bytes: None,
                 },
             );
             true
@@ -167,9 +170,22 @@ pub fn touch(ctx: &egui::Context, uri: &str) {
                 Entry {
                     frame,
                     registered: false,
+                    bytes: None,
                 },
             );
         }
+    }
+}
+
+/// Records how many bytes of pixels the image under `uri` decoded to, so
+/// [`sweep`] can weigh one whose texture has not been uploaded yet. The
+/// decoder calls this off the interface thread; an image forgotten while it
+/// decoded stays forgotten.
+pub fn sized(ctx: &egui::Context, uri: &str, bytes: usize) {
+    let registry = registry(ctx);
+    let mut entries = registry.0.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(entry) = entries.get_mut(uri) {
+        entry.bytes = Some(bytes);
     }
 }
 
@@ -224,17 +240,23 @@ pub fn sweep(ctx: &egui::Context) {
         };
         // egui names each texture it loads after its URI.
         let mut sizes: HashMap<&str, usize> = HashMap::new();
-        let mut total = 0;
         {
             let manager = ctx.tex_manager();
             let manager = manager.read();
             for (_, meta) in manager.allocated() {
                 if let Some((uri, _)) = entries.get_key_value(meta.name.as_str()) {
                     *sizes.entry(uri.as_str()).or_default() += meta.bytes_used();
-                    total += meta.bytes_used();
                 }
             }
         }
+        let cost = |uri: &str| {
+            sizes
+                .get(uri)
+                .copied()
+                .or_else(|| entries.get(uri).and_then(|entry| entry.bytes))
+                .unwrap_or(0)
+        };
+        let mut total: usize = entries.keys().map(|uri| cost(uri)).sum();
         let mut count = entries.len();
         if count <= resident && total <= budget {
             return;
@@ -251,7 +273,7 @@ pub fn sweep(ctx: &egui::Context) {
                 break;
             }
             count -= 1;
-            total -= sizes.get(uri).copied().unwrap_or(0);
+            total = total.saturating_sub(cost(uri));
             stale.push(uri.to_owned());
         }
         drop(sizes);
@@ -485,7 +507,18 @@ fn uri_path(file: &str) -> Option<&str> {
 /// longer edge at most [`LONGEST`]. The image keeps the picture's own size
 /// as its source size, so layouts that read it see the photo's real shape
 /// and dimensions.
+#[cfg(test)]
 fn decode_fitted(path: &Path, fit: Fit) -> Result<egui::ColorImage, String> {
+    decode_fitted_capped(path, fit, u32::MAX)
+}
+
+/// [`decode_fitted`], also keeping both sides within the largest texture the
+/// backend takes, so no decoded picture exceeds it.
+fn decode_fitted_capped(
+    path: &Path,
+    fit: Fit,
+    texture_side: u32,
+) -> Result<egui::ColorImage, String> {
     if path
         .metadata()
         .is_ok_and(|metadata| metadata.len() > crate::model::ATTACHMENT_DOWNLOAD_LIMIT)
@@ -510,6 +543,7 @@ fn decode_fitted(path: &Path, fit: Fit) -> Result<egui::ColorImage, String> {
         Fit::Within(across, down) => LONGEST.max(across.max(down)).min(VIEWER_LONGEST),
         Fit::Cover(_) => LONGEST,
     };
+    let cap = cap.min(texture_side.max(1));
     let scale = scale.min(f64::from(cap) / f64::from(long)).min(1.0);
     let picture = if scale < 1.0 {
         let fitted = |edge: u32| ((f64::from(edge) * scale).round() as u32).max(1);
@@ -530,10 +564,21 @@ fn decode_fitted(path: &Path, fit: Fit) -> Result<egui::ColorImage, String> {
 /// cannot read, such as a sticker's pack details, leaves it as it is.
 fn decode_whole(path: &Path) -> Result<image::DynamicImage, String> {
     use image::ImageDecoder as _;
-    let reader = image::ImageReader::open(path)
+    let mut reader = image::ImageReader::open(path)
         .and_then(image::ImageReader::with_guessed_format)
         .map_err(|error| error.to_string())?;
+    let mut limits = image::Limits::no_limits();
+    limits.max_image_width = Some(30_000);
+    limits.max_image_height = Some(30_000);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|error| error.to_string())?;
+    decoder
+        .set_limits(limits)
+        .map_err(|error| error.to_string())?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -549,7 +594,14 @@ fn decode_whole(path: &Path) -> Result<image::DynamicImage, String> {
 fn first_webp_frame(path: &Path) -> Option<image::DynamicImage> {
     use image::AnimationDecoder as _;
     let bytes = std::fs::read(path).ok()?;
-    let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    use image::ImageDecoder as _;
+    let mut decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut limits = image::Limits::no_limits();
+    limits.max_image_width = Some(30_000);
+    limits.max_image_height = Some(30_000);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
     if decoder.has_animation() {
         let frame = decoder.into_frames().next()?.ok()?;
         return Some(image::DynamicImage::ImageRgba8(frame.into_buffer()));
@@ -574,7 +626,7 @@ type Fits = Arc<Mutex<HashMap<String, Fitted>>>;
 /// before their turn and were forgotten are skipped rather than decoded.
 pub struct FitLoader {
     fits: Fits,
-    jobs: Mutex<Option<mpsc::Sender<(String, egui::Context)>>>,
+    jobs: Mutex<Option<mpsc::Sender<(String, egui::Context, u32)>>>,
 }
 
 impl Default for FitLoader {
@@ -590,7 +642,7 @@ impl FitLoader {
     fn queue(&self, uri: &str, ctx: &egui::Context) {
         let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if jobs.is_none() {
-            let (sender, receiver) = mpsc::channel::<(String, egui::Context)>();
+            let (sender, receiver) = mpsc::channel::<(String, egui::Context, u32)>();
             let fits = Arc::clone(&self.fits);
             let started = std::thread::Builder::new()
                 .name("fit-pictures".into())
@@ -606,7 +658,8 @@ impl FitLoader {
             *jobs = Some(sender);
         }
         if let Some(sender) = jobs.as_ref() {
-            let _ = sender.send((uri.to_owned(), ctx.clone()));
+            let side = u32::try_from(ctx.input(|input| input.max_texture_side)).unwrap_or(u32::MAX);
+            let _ = sender.send((uri.to_owned(), ctx.clone(), side));
         }
     }
 }
@@ -675,9 +728,9 @@ fn decode_thumbnail(bytes: &[u8]) -> Option<egui::ColorImage> {
 /// The decoder thread: takes every waiting request, decodes the newest still
 /// wanted, and puts the rest back. When a burst drains and the thread sits
 /// idle briefly, it returns its thread-local mimalloc pages to the OS.
-fn decode_jobs(receiver: &mpsc::Receiver<(String, egui::Context)>, fits: &Fits) {
+fn decode_jobs(receiver: &mpsc::Receiver<(String, egui::Context, u32)>, fits: &Fits) {
     const IDLE_COLLECT: Duration = Duration::from_millis(500);
-    let mut waiting: Vec<(String, egui::Context)> = Vec::new();
+    let mut waiting: Vec<(String, egui::Context, u32)> = Vec::new();
     let mut dirty = false;
     loop {
         if waiting.is_empty() {
@@ -699,7 +752,7 @@ fn decode_jobs(receiver: &mpsc::Receiver<(String, egui::Context)>, fits: &Fits) 
             }
         }
         waiting.extend(receiver.try_iter());
-        let Some((uri, ctx)) = waiting.pop() else {
+        let Some((uri, ctx, texture_side)) = waiting.pop() else {
             continue;
         };
         let wanted = matches!(
@@ -717,7 +770,7 @@ fn decode_jobs(receiver: &mpsc::Receiver<(String, egui::Context)>, fits: &Fits) 
                 // this picture; it must not end the thread every later
                 // picture waits on, or the app (see `contain_panics`).
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    decode_fitted(Path::new(path), fit)
+                    decode_fitted_capped(Path::new(path), fit, texture_side)
                 }))
                 .unwrap_or_else(|_| Err("the picture could not be decoded".to_owned()))
             });
@@ -726,7 +779,10 @@ fn decode_jobs(receiver: &mpsc::Receiver<(String, egui::Context)>, fits: &Fits) 
         // Forgotten while it was being decoded: nobody draws it any more.
         if let Some(entry @ Fitted::Pending) = fits.get_mut(&uri) {
             *entry = match result {
-                Ok(image) => Fitted::Ready(Arc::new(image)),
+                Ok(image) => {
+                    crate::image_cache::sized(&ctx, &uri, image.pixels.len() * 4);
+                    Fitted::Ready(Arc::new(image))
+                }
                 Err(error) => {
                     log::warn!("could not decode a picture: {error}");
                     Fitted::Failed(error)

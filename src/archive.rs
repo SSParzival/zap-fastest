@@ -727,6 +727,9 @@ impl Archive {
     }
 
     fn prepare(connection: Connection) -> Result<Self> {
+        // Default rusqlite cache capacity is 16 statements; hot sync and
+        // deletion loops use more distinct cached queries than that.
+        connection.set_prepared_statement_cache_capacity(128);
         connection.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -765,6 +768,22 @@ impl Archive {
         )?;
         connection.execute_batch(broadcast_lists::INDEX)?;
         Self::add_downloaded_marker(&connection)?;
+        // Guarded partial indexes so checking whether another message still
+        // references a deleted or revoked attachment (`file_used_outside`)
+        // does an indexed lookup instead of scanning every message row.
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_media_path
+                 ON messages (CASE WHEN json_valid(content) THEN json_extract(content, '$.media.path') END)
+                 WHERE CASE WHEN json_valid(content) THEN json_extract(content, '$.media.path') IS NOT NULL ELSE 0 END;
+             CREATE INDEX IF NOT EXISTS messages_extra_media
+                 ON messages (chat, id)
+                 WHERE CASE WHEN json_valid(content) THEN (
+                     json_extract(content, '$.card.image.path') IS NOT NULL
+                     OR json_extract(content, '$.motion.path') IS NOT NULL
+                     OR json_extract(content, '$.audio.path') IS NOT NULL
+                     OR json_type(content, '$.card.carousel') = 'array'
+                 ) ELSE 0 END;",
+        )?;
         media_jobs::install(&connection)?;
         connection.execute_batch(call_log::SCHEMA)?;
         connection.execute_batch(disappearing::SCHEMA)?;
@@ -940,18 +959,20 @@ impl Archive {
 
     /// Creates a chat or replaces a phone-number title with a better name.
     pub fn upsert_chat(&self, chat: &Chat) -> Result<()> {
-        self.connection.execute(
-            "INSERT INTO chats (id, name, kind, last_activity, unread, archived, pinned, muted_until, pinned_at, group_subject_known)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                group_subject_known = excluded.group_subject_known,
-                last_activity = MAX(last_activity, excluded.last_activity),
-                archived = CASE WHEN archive_updated_at IS NULL THEN excluded.archived ELSE archived END,
-                pinned = CASE WHEN pin_updated_at IS NULL THEN excluded.pinned ELSE pinned END,
-                pinned_at = CASE WHEN pin_updated_at IS NULL THEN excluded.pinned_at ELSE pinned_at END,
-                muted_until = CASE WHEN mute_updated_at IS NULL THEN excluded.muted_until ELSE muted_until END",
-            params![
+        self.connection
+            .prepare_cached(
+                "INSERT INTO chats (id, name, kind, last_activity, unread, archived, pinned, muted_until, pinned_at, group_subject_known)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    group_subject_known = excluded.group_subject_known,
+                    last_activity = MAX(last_activity, excluded.last_activity),
+                    archived = CASE WHEN archive_updated_at IS NULL THEN excluded.archived ELSE archived END,
+                    pinned = CASE WHEN pin_updated_at IS NULL THEN excluded.pinned ELSE pinned END,
+                    pinned_at = CASE WHEN pin_updated_at IS NULL THEN excluded.pinned_at ELSE pinned_at END,
+                    muted_until = CASE WHEN mute_updated_at IS NULL THEN excluded.muted_until ELSE muted_until END",
+            )?
+            .execute(params![
                 chat.id,
                 chat.name,
                 kind_name(chat.kind),
@@ -962,26 +983,25 @@ impl Archive {
                 chat.muted_until,
                 chat.pinned_at,
                 chat.group_subject_known,
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
     /// Inserts a chat row only when missing.
     pub fn ensure_chat(&self, id: &str, name: &str) -> Result<()> {
-        self.connection.execute(
-            "INSERT OR IGNORE INTO chats (id, name, kind) VALUES (?1, ?2, ?3)",
-            params![id, name, kind_name(ChatKind::from_id(id))],
-        )?;
+        self.connection
+            .prepare_cached("INSERT OR IGNORE INTO chats (id, name, kind) VALUES (?1, ?2, ?3)")?
+            .execute(params![id, name, kind_name(ChatKind::from_id(id))])?;
         Ok(())
     }
 
     /// Moves a chat's activity forward to `timestamp` (Unix seconds), never back.
     pub fn touch_activity(&self, id: &str, timestamp: i64) -> Result<()> {
-        self.connection.execute(
-            "UPDATE chats SET last_activity = MAX(last_activity, ?2) WHERE id = ?1",
-            params![id, timestamp],
-        )?;
+        self.connection
+            .prepare_cached(
+                "UPDATE chats SET last_activity = MAX(last_activity, ?2) WHERE id = ?1",
+            )?
+            .execute(params![id, timestamp])?;
         Ok(())
     }
 
@@ -1412,7 +1432,7 @@ impl Archive {
     }
 
     pub fn chat(&self, id: &str) -> Result<Option<Chat>> {
-        let mut statement = self.connection.prepare(&format!(
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT {CHAT_COLUMNS} {CHAT_JOIN} WHERE c.id = ?1"
         ))?;
         statement.query_row(params![id], chat_from_row).optional()
@@ -2101,6 +2121,83 @@ impl Archive {
             transaction.commit()?;
             return Ok(());
         }
+        self.execute_insert_message(message, raw)?;
+        if matches!(message.content, Content::Image { motion: None, .. }) {
+            self.connection
+                .prepare_cached(MARK_MOTION)?
+                .execute(params![message.chat, message.id])?;
+        }
+        self.connection
+            .prepare_cached(
+                "UPDATE chats SET last_activity = MAX(last_activity, ?2) WHERE id = ?1",
+            )?
+            .execute(params![message.chat, message.timestamp])?;
+        if !matches!(
+            message.content,
+            Content::Audio {
+                voice_note: true,
+                ..
+            }
+        ) {
+            self.connection
+                .prepare_cached("DELETE FROM transcriptions WHERE chat = ?1 AND message = ?2")?
+                .execute(params![message.chat, message.id])?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Fast path for history sync where the caller has already verified the
+    /// message is not in `message_removals` / confirmed `pending_message_removals`
+    /// and updates `chats.last_activity` once per chat at the end of the loop.
+    pub fn insert_history_message(
+        &self,
+        message: &Message,
+        raw: Option<&[u8]>,
+        is_new: bool,
+    ) -> Result<()> {
+        let needs_motion = matches!(message.content, Content::Image { motion: None, .. });
+        let needs_clear_transcription = !is_new
+            && !matches!(
+                message.content,
+                Content::Audio {
+                    voice_note: true,
+                    ..
+                }
+            );
+        if !needs_motion && !needs_clear_transcription {
+            // Single SQL statement is atomic on its own inside a batch without
+            // needing a per-message SAVEPOINT / RELEASE SAVEPOINT pair.
+            self.execute_insert_message(message, raw)?;
+            return Ok(());
+        }
+        let transaction = Batch::begin(&self.connection)?;
+        self.execute_insert_message(message, raw)?;
+        if needs_motion {
+            self.connection
+                .prepare_cached(MARK_MOTION)?
+                .execute(params![message.chat, message.id])?;
+        }
+        if needs_clear_transcription {
+            self.connection
+                .prepare_cached("DELETE FROM transcriptions WHERE chat = ?1 AND message = ?2")?
+                .execute(params![message.chat, message.id])?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn execute_insert_message(&self, message: &Message, raw: Option<&[u8]>) -> Result<()> {
+        let reactions = if message.reactions.is_empty() {
+            std::borrow::Cow::Borrowed("[]")
+        } else {
+            std::borrow::Cow::Owned(serde_json::to_string(&message.reactions).unwrap_or_default())
+        };
+        let mentions = if message.mentions.is_empty() {
+            std::borrow::Cow::Borrowed("[]")
+        } else {
+            std::borrow::Cow::Owned(serde_json::to_string(&message.mentions).unwrap_or_default())
+        };
         self.connection.prepare_cached(
             "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?19)
@@ -2138,11 +2235,11 @@ impl Archive {
                     .quoted
                     .as_ref()
                     .map(|quoted| serde_json::to_string(quoted).unwrap_or_default()),
-                serde_json::to_string(&message.reactions).unwrap_or_default(),
+                reactions.as_ref(),
                 message.edited,
                 raw,
                 message.thumbnail.as_deref(),
-                serde_json::to_string(&message.mentions).unwrap_or_default(),
+                mentions.as_ref(),
                 message.forwarded,
                 message.delivered_at,
                 message.read_at,
@@ -2150,27 +2247,6 @@ impl Archive {
                 status_rank(Delivery::Failed),
                 message.history_order,
             ])?;
-        if matches!(message.content, Content::Image { motion: None, .. }) {
-            self.connection
-                .execute(MARK_MOTION, params![message.chat, message.id])?;
-        }
-        self.connection.execute(
-            "UPDATE chats SET last_activity = MAX(last_activity, ?2) WHERE id = ?1",
-            params![message.chat, message.timestamp],
-        )?;
-        if !matches!(
-            message.content,
-            Content::Audio {
-                voice_note: true,
-                ..
-            }
-        ) {
-            self.connection.execute(
-                "DELETE FROM transcriptions WHERE chat = ?1 AND message = ?2",
-                params![message.chat, message.id],
-            )?;
-        }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -2637,20 +2713,20 @@ impl Archive {
         let transaction = Batch::begin(&self.connection)?;
         let mut deleted = 0;
         for chat in chats {
-            transaction.execute(
-                "INSERT INTO message_removals (account, chat, id)
-                 VALUES (COALESCE((SELECT value FROM meta WHERE key = 'me_pn'), ''), ?1, ?2)
-                 ON CONFLICT(chat, id) DO UPDATE SET account = excluded.account",
-                params![chat, id],
-            )?;
-            deleted += transaction.execute(
-                "DELETE FROM messages WHERE chat = ?1 AND id = ?2",
-                params![chat, id],
-            )?;
-            transaction.execute(
-                "DELETE FROM pending_message_removals WHERE chat = ?1 AND id = ?2",
-                params![chat, id],
-            )?;
+            self.connection
+                .prepare_cached(
+                    "INSERT INTO message_removals (account, chat, id)
+                     VALUES (COALESCE((SELECT value FROM meta WHERE key = 'me_pn'), ''), ?1, ?2)
+                     ON CONFLICT(chat, id) DO UPDATE SET account = excluded.account",
+                )?
+                .execute(params![chat, id])?;
+            deleted += self
+                .connection
+                .prepare_cached("DELETE FROM messages WHERE chat = ?1 AND id = ?2")?
+                .execute(params![chat, id])?;
+            self.connection
+                .prepare_cached("DELETE FROM pending_message_removals WHERE chat = ?1 AND id = ?2")?
+                .execute(params![chat, id])?;
         }
         transaction.commit()?;
         Ok(deleted > 0)
@@ -2658,13 +2734,14 @@ impl Archive {
 
     /// Records intent before sending so interruption cannot lose the deletion.
     pub fn queue_message_removal(&self, account: &str, chat: &str, id: &str) -> Result<()> {
-        self.connection.execute(
-            "INSERT INTO pending_message_removals (account, chat, id) VALUES (?1, ?2, ?3)
-             ON CONFLICT(chat, id) DO UPDATE SET
-                confirmed = CASE WHEN account = excluded.account THEN confirmed ELSE 0 END,
-                account = excluded.account",
-            params![account, chat, id],
-        )?;
+        self.connection
+            .prepare_cached(
+                "INSERT INTO pending_message_removals (account, chat, id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(chat, id) DO UPDATE SET
+                    confirmed = CASE WHEN account = excluded.account THEN confirmed ELSE 0 END,
+                    account = excluded.account",
+            )?
+            .execute(params![account, chat, id])?;
         Ok(())
     }
 
@@ -2673,16 +2750,18 @@ impl Archive {
         let transaction = Batch::begin(&self.connection)?;
         // The caller supplies the current protocol account, including before its
         // Connected event. Bind replay checks to that same persisted identity.
-        transaction.execute(
-            "INSERT INTO meta (key, value) VALUES ('me_pn', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [account],
-        )?;
+        self.connection
+            .prepare_cached(
+                "INSERT INTO meta (key, value) VALUES ('me_pn', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute([account])?;
         for chat in chats {
-            transaction.execute(
-                "INSERT INTO pending_message_removals (account, chat, id, confirmed) VALUES (?1, ?2, ?3, 1)
-                 ON CONFLICT(chat, id) DO UPDATE SET account = excluded.account, confirmed = 1",
-                params![account, chat, id],
-            )?;
+            self.connection
+                .prepare_cached(
+                    "INSERT INTO pending_message_removals (account, chat, id, confirmed) VALUES (?1, ?2, ?3, 1)
+                     ON CONFLICT(chat, id) DO UPDATE SET account = excluded.account, confirmed = 1",
+                )?
+                .execute(params![account, chat, id])?;
         }
         transaction.commit()
     }
@@ -2718,19 +2797,40 @@ impl Archive {
 
     /// Whether an account deletion prevents this message from being imported again.
     pub fn message_removed(&self, chat: &str, id: &str) -> Result<bool> {
-        self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM message_removals WHERE chat = ?1 AND id = ?2
-                AND account = COALESCE((SELECT value FROM meta WHERE key = 'me_pn'), ''))
-                OR EXISTS(SELECT 1 FROM pending_message_removals WHERE chat = ?1 AND id = ?2 AND confirmed = 1
-                    AND account = (SELECT value FROM meta WHERE key = 'me_pn'))",
-            params![chat, id],
-            |row| row.get(0),
-        )
+        self.connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM message_removals WHERE chat = ?1 AND id = ?2
+                    AND account = COALESCE((SELECT value FROM meta WHERE key = 'me_pn'), ''))
+                    OR EXISTS(SELECT 1 FROM pending_message_removals WHERE chat = ?1 AND id = ?2 AND confirmed = 1
+                        AND account = (SELECT value FROM meta WHERE key = 'me_pn'))",
+            )?
+            .query_row(params![chat, id], |row| row.get(0))
+    }
+
+    /// Every message id in `chat` blocked from re-import by either a durable
+    /// removal barrier or a confirmed pending removal. Loaded once per chat
+    /// during history sync instead of querying per message.
+    pub fn all_removed_message_ids(&self, chat: &str) -> Result<std::collections::HashSet<String>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id FROM message_removals WHERE chat = ?1
+                AND account = COALESCE((SELECT value FROM meta WHERE key = 'me_pn'), '')
+             UNION
+             SELECT id FROM pending_message_removals WHERE chat = ?1 AND confirmed = 1
+                AND account = (SELECT value FROM meta WHERE key = 'me_pn')",
+        )?;
+        statement.query_map([chat], |row| row.get(0))?.collect()
+    }
+
+    /// Whether `chat` already has any archived messages.
+    pub fn has_messages(&self, chat: &str) -> Result<bool> {
+        self.connection
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE chat = ?1 LIMIT 1)")?
+            .query_row([chat], |row| row.get(0))
     }
 
     /// Deletion barriers to reconcile when a privacy id gains its canonical chat.
     pub fn removed_message_ids(&self, chat: &str) -> Result<Vec<String>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT id FROM message_removals WHERE chat = ?1
                 AND account = COALESCE((SELECT value FROM meta WHERE key = 'me_pn'), '')",
         )?;
@@ -2740,11 +2840,8 @@ impl Archive {
     /// Removes a chat with everything stored for it.
     pub fn removal_point(&self, chat: &str) -> Result<Option<i64>> {
         self.connection
-            .query_row(
-                "SELECT through FROM chat_removals WHERE chat = ?1",
-                params![chat],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT through FROM chat_removals WHERE chat = ?1")?
+            .query_row(params![chat], |row| row.get(0))
             .optional()
     }
 
@@ -2932,11 +3029,17 @@ impl Archive {
     /// Attachment paths of message `id` in any of `chats`, read by key. Unlike
     /// `files_only_in` it does not check every other message for them.
     pub fn message_files(&self, chats: &[String], id: &str) -> Result<Vec<PathBuf>> {
-        let chats = serde_json::to_string(chats).unwrap_or_default();
-        let mut files = self.cached_media(
-            "m.id = ?2 AND m.chat IN (SELECT value FROM json_each(?1))",
-            params![chats, id],
-        )?;
+        let mut files = match chats {
+            [] => return Ok(Vec::new()),
+            [chat] => self.cached_media("m.chat = ?1 AND m.id = ?2", params![chat, id])?,
+            _ => {
+                let chats = serde_json::to_string(chats).unwrap_or_default();
+                self.cached_media(
+                    "m.id = ?2 AND m.chat IN (SELECT value FROM json_each(?1))",
+                    params![chats, id],
+                )?
+            }
+        };
         files.sort();
         files.dedup();
         Ok(files)
@@ -2951,20 +3054,35 @@ impl Archive {
     /// Whether a message other than `id` in the JSON list `chats` points at
     /// `file`, as an attachment, a card or carousel picture, a motion clip, or
     /// an audio sticker's sound.
+    ///
+    /// Split into two `EXISTS` predicates matching the guarded partial indexes
+    /// `messages_media_path` and `messages_extra_media` so deleting or revoking
+    /// a media message never scans non-media rows.
     fn file_used_outside(&self, chats: &str, id: &str, file: &Path) -> Result<bool> {
         let carousel = carousel_json("content");
         self.connection
             .prepare_cached(&format!(
-                "SELECT EXISTS (SELECT 1 FROM messages
-                     WHERE NOT (id = ?2 AND chat IN (SELECT value FROM json_each(?1)))
-                       AND json_valid(content)
-                       AND (json_extract(content, '$.media.path') = ?3
-                            OR json_extract(content, '$.card.image.path') = ?3
+                "SELECT EXISTS (
+                     SELECT 1 FROM messages
+                     WHERE (CASE WHEN json_valid(content) THEN json_extract(content, '$.media.path') IS NOT NULL ELSE 0 END)
+                       AND (CASE WHEN json_valid(content) THEN json_extract(content, '$.media.path') END) = ?3
+                       AND NOT (id = ?2 AND chat IN (SELECT value FROM json_each(?1)))
+                 ) OR EXISTS (
+                     SELECT 1 FROM messages
+                     WHERE (CASE WHEN json_valid(content) THEN (
+                                json_extract(content, '$.card.image.path') IS NOT NULL
+                                OR json_extract(content, '$.motion.path') IS NOT NULL
+                                OR json_extract(content, '$.audio.path') IS NOT NULL
+                                OR json_type(content, '$.card.carousel') = 'array'
+                            ) ELSE 0 END)
+                       AND NOT (id = ?2 AND chat IN (SELECT value FROM json_each(?1)))
+                       AND (json_extract(content, '$.card.image.path') = ?3
                             OR json_extract(content, '$.motion.path') = ?3
                             OR json_extract(content, '$.audio.path') = ?3
                             OR EXISTS (SELECT 1 FROM json_each({carousel}, '$.card.carousel') c
                                        WHERE c.type = 'object'
-                                         AND json_extract(c.value, '$.image.path') = ?3)))"
+                                         AND json_extract(c.value, '$.image.path') = ?3))
+                 )"
             ))?
             .query_row(params![chats, id, file.to_string_lossy()], |row| row.get(0))
     }
@@ -2974,7 +3092,7 @@ impl Archive {
     /// and each carousel card's image.
     fn cached_media(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<PathBuf>> {
         let carousel = carousel_json("m.content");
-        let mut statement = self.connection.prepare(&format!(
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT file FROM (
                  SELECT json_extract(m.content, '$.media.path') AS file FROM messages m WHERE {filter}
                  UNION ALL
@@ -3047,20 +3165,24 @@ impl Archive {
     }
 
     pub fn message(&self, chat: &str, id: &str) -> Result<Option<Message>> {
-        self.message_with(chat, id, "thumbnail")
+        self.message_with(chat, id, true)
     }
 
     /// The message without its preview blob, for a row that only lists it.
     pub fn message_bare(&self, chat: &str, id: &str) -> Result<Option<Message>> {
-        self.message_with(chat, id, "NULL AS thumbnail")
+        self.message_with(chat, id, false)
     }
 
-    /// Reads one message, with `thumbnail` standing for the preview column.
-    fn message_with(&self, chat: &str, id: &str, thumbnail: &str) -> Result<Option<Message>> {
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, {thumbnail}, mentions, forwarded, delivered_at, read_at, history_order
+    /// Reads one message, optionally skipping the preview blob.
+    fn message_with(&self, chat: &str, id: &str, with_thumbnail: bool) -> Result<Option<Message>> {
+        let sql = if with_thumbnail {
+            "SELECT sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
              FROM messages WHERE chat = ?1 AND id = ?2"
-        ))?;
+        } else {
+            "SELECT sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, NULL AS thumbnail, mentions, forwarded, delivered_at, read_at, history_order
+             FROM messages WHERE chat = ?1 AND id = ?2"
+        };
+        let mut statement = self.connection.prepare_cached(sql)?;
         statement
             .query_row(params![chat, id], |row| {
                 let content: String = row.get(4)?;
@@ -3111,11 +3233,8 @@ impl Archive {
     /// Returns a message's raw protobuf for attachment downloads.
     pub fn raw(&self, chat: &str, id: &str) -> Result<Option<Vec<u8>>> {
         self.connection
-            .query_row(
-                "SELECT raw FROM messages WHERE chat = ?1 AND id = ?2",
-                params![chat, id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT raw FROM messages WHERE chat = ?1 AND id = ?2")?
+            .query_row(params![chat, id], |row| row.get(0))
             .optional()
             .map(Option::flatten)
     }
@@ -3445,20 +3564,21 @@ impl Archive {
     }
 
     pub fn upsert_contact(&self, contact: &Contact) -> Result<()> {
-        self.connection.execute(
-            "INSERT INTO contacts (id, full_name, first_name, push_name) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET
-                first_name = CASE WHEN excluded.full_name IS NULL THEN first_name
-                    ELSE excluded.first_name END,
-                full_name = COALESCE(excluded.full_name, full_name),
-                push_name = COALESCE(excluded.push_name, push_name)",
-            params![
+        self.connection
+            .prepare_cached(
+                "INSERT INTO contacts (id, full_name, first_name, push_name) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    first_name = CASE WHEN excluded.full_name IS NULL THEN first_name
+                        ELSE excluded.first_name END,
+                    full_name = COALESCE(excluded.full_name, full_name),
+                    push_name = COALESCE(excluded.push_name, push_name)",
+            )?
+            .execute(params![
                 contact.id,
                 contact.full_name,
                 contact.first_name,
                 contact.push_name
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
@@ -7903,6 +8023,128 @@ mod transcription_tests {
         assert_eq!(
             archive.transcription(chat, "m1").expect("reads"),
             Some("better result".into())
+        );
+    }
+
+    #[test]
+    fn file_used_outside_uses_partial_indexes_and_handles_all_media_kinds() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "media@s.whatsapp.net";
+        archive.ensure_chat(chat, "Media").expect("chat");
+        let media_path = PathBuf::from("/tmp/shared-photo.jpg");
+        let motion_path = PathBuf::from("/tmp/shared-motion.mp4");
+        let audio_path = PathBuf::from("/tmp/shared-sticker-audio.ogg");
+
+        let mut img = super::tests::message(chat, "m-img", 10, false);
+        img.content = Content::Image {
+            media: crate::model::Media {
+                path: Some(media_path.clone()),
+                mime: "image/jpeg".into(),
+                size: 123,
+                width: Some(10),
+                height: Some(10),
+                album: None,
+                state: crate::model::MediaState::Idle,
+            },
+            caption: None,
+            motion: Some(crate::model::Motion {
+                path: Some(motion_path.clone()),
+                state: crate::model::MediaState::Idle,
+            }),
+        };
+        archive.insert_message(&img, None).expect("insert img");
+
+        let mut sticker = super::tests::message(chat, "m-sticker", 11, false);
+        sticker.content = Content::Sticker {
+            media: crate::model::Media {
+                path: Some(media_path.clone()),
+                mime: "image/webp".into(),
+                size: 99,
+                width: Some(512),
+                height: Some(512),
+                album: None,
+                state: crate::model::MediaState::Idle,
+            },
+            animated: false,
+            audio: Some(crate::model::Motion {
+                path: Some(audio_path.clone()),
+                state: crate::model::MediaState::Idle,
+            }),
+        };
+        archive
+            .insert_message(&sticker, None)
+            .expect("insert sticker");
+
+        // Corrupt non-JSON content must not break the guarded partial indexes or query.
+        archive
+            .connection
+            .execute(
+                "INSERT INTO messages (chat, id, sender, from_me, timestamp, content, status, reactions, edited, mentions, forwarded)
+                 VALUES (?1, 'm-corrupt', ?1, 0, 12, '{not json', 3, '[]', 0, '[]', 0)",
+                params![chat],
+            )
+            .expect("insert corrupt row");
+
+        // `media_path` is referenced by both m-img and m-sticker.
+        let only_img = archive
+            .files_only_in(&[chat.to_owned()], "m-img")
+            .expect("files_only_in");
+        assert_eq!(only_img, vec![motion_path.clone()]);
+        assert!(archive.file_in_use(&media_path).expect("in use"));
+        assert!(archive.file_in_use(&motion_path).expect("motion in use"));
+        assert!(archive.file_in_use(&audio_path).expect("audio in use"));
+        assert!(
+            !archive
+                .file_in_use(Path::new("/tmp/missing.jpg"))
+                .expect("missing")
+        );
+
+        // Verify SQLite uses our partial indexes rather than scanning the full messages table.
+        let carousel = carousel_json("content");
+        let explain_sql = format!(
+            "EXPLAIN QUERY PLAN
+             SELECT EXISTS (
+                 SELECT 1 FROM messages
+                 WHERE (CASE WHEN json_valid(content) THEN json_extract(content, '$.media.path') IS NOT NULL ELSE 0 END)
+                   AND (CASE WHEN json_valid(content) THEN json_extract(content, '$.media.path') END) = ?3
+                   AND NOT (id = ?2 AND chat IN (SELECT value FROM json_each(?1)))
+             ) OR EXISTS (
+                 SELECT 1 FROM messages
+                 WHERE (CASE WHEN json_valid(content) THEN (
+                            json_extract(content, '$.card.image.path') IS NOT NULL
+                            OR json_extract(content, '$.motion.path') IS NOT NULL
+                            OR json_extract(content, '$.audio.path') IS NOT NULL
+                            OR json_type(content, '$.card.carousel') = 'array'
+                        ) ELSE 0 END)
+                   AND NOT (id = ?2 AND chat IN (SELECT value FROM json_each(?1)))
+                   AND (json_extract(content, '$.card.image.path') = ?3
+                        OR json_extract(content, '$.motion.path') = ?3
+                        OR json_extract(content, '$.audio.path') = ?3
+                        OR EXISTS (SELECT 1 FROM json_each({carousel}, '$.card.carousel') c
+                                   WHERE c.type = 'object'
+                                     AND json_extract(c.value, '$.image.path') = ?3))
+             )"
+        );
+        let mut stmt = archive.connection.prepare(&explain_sql).expect("explain");
+        let plan: Vec<String> = stmt
+            .query_map(params!["[]", "", "/tmp/shared-photo.jpg"], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("plan rows")
+            .collect::<Result<_>>()
+            .expect("collect plan");
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("messages_media_path"),
+            "expected messages_media_path index in plan:\n{joined}"
+        );
+        assert!(
+            joined.contains("messages_extra_media"),
+            "expected messages_extra_media index in plan:\n{joined}"
+        );
+        assert!(
+            !joined.contains("SCAN messages\n") && !joined.ends_with("SCAN messages"),
+            "unexpected full table scan in plan:\n{joined}"
         );
     }
 }

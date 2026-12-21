@@ -161,9 +161,15 @@ pub const INFO_TOAST_LIFETIME: Duration = Duration::from_millis(3200);
 const MAX_ERROR_TOASTS: usize = 3;
 /// Typing-state timeout when no stop event arrives.
 const TYPING_TIMEOUT: Duration = Duration::from_secs(12);
+/// How fresh a message must be for its whole second to be trusted as newer
+/// than a typing state received before it, in seconds of arrival delay.
+const PROMPT: f64 = 10.0;
 /// How long other apps' media stays paused while the next voice message of a
 /// run downloads. A stalled download must not keep music paused for good.
 const VOICE_FETCH_HOLD: Duration = Duration::from_secs(10);
+/// How often remembered profile pictures are checked against the disk. The
+/// check runs here, not in the per-frame lookups, so repaints never wait on it.
+pub(crate) const PICTURE_CHECK: Duration = Duration::from_secs(5);
 /// How long the zoom and display scale hold still before the font atlas is
 /// rebuilt for them, so a drag between displays or a run of zoom steps
 /// rebuilds it once.
@@ -226,6 +232,11 @@ pub struct Conversation {
     /// transcript can keep it where the reader was looking when the page
     /// lands rather than jumping up to the new rows above it.
     pub(crate) keep_place: Option<String>,
+    /// Whether the reader moved the transcript themselves (wheel, trackpad,
+    /// scroll bar, keys, a drag at its edge) since it last stuck to the end.
+    /// Only then is reaching its top their ask for older messages: the unread
+    /// divider also leaves the view near the top of a short chat.
+    pub(crate) reader_moved: bool,
     /// Messages taken out of view while their deletion for me waits out the
     /// undo grace and WhatsApp's answer, by id, to put back on an undo.
     pub(crate) deleting: HashMap<String, Message>,
@@ -545,6 +556,8 @@ pub struct App {
 
     /// A sent message moves its chat up, so the chat list goes to the top.
     pub scroll_chats_to_top: bool,
+    /// When remembered profile pictures were last checked against the disk.
+    pictures_checked: Instant,
     pub composer: String,
     pub(crate) emoticon_undo: Option<EmoticonUndo>,
     composer_mentions: Vec<ComposerMention>,
@@ -636,6 +649,10 @@ pub struct App {
     paste_before_release: bool,
     /// When a `Paste` event last arrived with Ctrl/Cmd held.
     held_paste_at: Option<f64>,
+    /// A held Ctrl/Cmd+V already delivered its first `Paste`.
+    paste_held: bool,
+    /// That held press staged an attachment, so repeats drop their text.
+    paste_staged: bool,
     /// Last observed command state, distinguishing a new shortcut from V-up.
     paste_command_down: bool,
     /// A V press delivered to us, unlike the press swallowed by native paste.
@@ -1425,6 +1442,7 @@ impl App {
             custom_emoji_request: 0,
             custom_emoji_pending: None,
             scroll_chats_to_top: false,
+            pictures_checked: Instant::now(),
             composer: String::new(),
             emoticon_undo: None,
             composer_mentions: Vec::new(),
@@ -1474,6 +1492,8 @@ impl App {
             dropping: false,
             paste_before_release: false,
             held_paste_at: None,
+            paste_held: false,
+            paste_staged: false,
             paste_command_down: false,
             ordinary_v_down: false,
             saw_paste_command: false,
@@ -2907,6 +2927,9 @@ impl App {
                 std::sync::Arc::clone(&self.copy_rows),
             );
         });
+        // Stops the input method's empty preedits echoing every frame while
+        // a field has focus on Wayland (#1153).
+        ctx.add_plugin(crate::ime::ImeEcho::default());
         ctx.add_plugin(crate::ui::conversation::SelectionLeash::new(
             std::sync::Arc::clone(&self.selection_view),
         ));
@@ -2933,6 +2956,8 @@ impl App {
         self.window_hidden = false;
         self.paste_before_release = false;
         self.held_paste_at = None;
+        self.paste_held = false;
+        self.paste_staged = false;
         self.paste_command_down = false;
         self.ordinary_v_down = false;
         self.saw_paste_command = false;
@@ -3885,6 +3910,70 @@ impl App {
         })
     }
 
+    /// Ends a sender's typing state when their message arrives: only theirs
+    /// in a group, every state in a direct chat, where only the contact can
+    /// be typing and their id may arrive in another form (a privacy id) than
+    /// the message's.
+    fn end_typing(&mut self, chat: &str, sender: &str, sent_at: i64) {
+        use crate::model::ChatKind;
+        let group = ChatKind::from_id(chat) == ChatKind::Group;
+        let now = Instant::now();
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |wall| wall.as_secs_f64());
+        let Some(typers) = self.typing.get_mut(chat) else {
+            return;
+        };
+        let ends = |since: Instant| {
+            Self::message_ends_typing(
+                now.saturating_duration_since(since).as_secs_f64(),
+                wall,
+                sent_at,
+            )
+        };
+        if group {
+            typers.retain(|(who, since)| who != sender || !ends(*since));
+        } else {
+            typers.retain(|(_, since)| !ends(*since));
+        }
+    }
+
+    /// Whether a message sent at `sent_at` can end a typing state that began
+    /// `ago` seconds before the message was handled, at wall-clock second
+    /// `wall`.
+    fn message_ends_typing(ago: f64, wall: f64, sent_at: i64) -> bool {
+        let age = wall - sent_at as f64;
+        ago > age || age < PROMPT
+    }
+
+    /// Moves typing state saved under a privacy id to the phone number once
+    /// the mapping is learned, so the dots end with the next message instead
+    /// of waiting for `TYPING_TIMEOUT`.
+    fn rekey_typing(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        if let Some(typers) = self.typing.remove(from) {
+            self.typing.entry(to.to_owned()).or_default().extend(typers);
+        }
+        for typers in self.typing.values_mut() {
+            for (who, _) in typers.iter_mut() {
+                if who == from {
+                    *who = to.to_owned();
+                }
+            }
+            let mut kept: Vec<(String, Instant)> = Vec::new();
+            for typer in typers.drain(..) {
+                match kept.iter_mut().find(|(who, _)| *who == typer.0) {
+                    Some(existing) if existing.1 < typer.1 => *existing = typer,
+                    Some(_) => {}
+                    None => kept.push(typer),
+                }
+            }
+            *typers = kept;
+        }
+    }
+
     /// Active typers in a chat as id and display name.
     pub fn typing_in(&self, chat: &str) -> Vec<(String, String)> {
         self.typing
@@ -4153,6 +4242,7 @@ impl App {
                 chats,
                 state,
             } => {
+                self.rekey_typing(&from, &to);
                 if !self.events_hidden
                     && let Some(Dialog::ConfirmBlock { chat, .. }) = &mut self.dialog
                     && chat == &from
@@ -4455,22 +4545,30 @@ impl App {
                     self.storage_stats_asked = false;
                 }
             }
-            Event::Incoming { chat, message } => {
-                if live && !message.from_me && self.open_chat.as_deref() == Some(chat.as_str()) {
-                    self.announce_accessibility("New message in the open conversation");
-                }
-                self.maybe_notify(&chat, &message);
-                if self.settings.auto_transcribe_voice
-                    && !message.from_me
-                    && matches!(
-                        message.content,
-                        Content::Audio {
-                            voice_note: true,
-                            ..
-                        }
-                    )
-                {
-                    self.request_transcription(chat, message.id.clone(), false);
+            Event::Incoming {
+                chat,
+                message,
+                notify,
+            } => {
+                self.end_typing(&chat, &message.sender, message.timestamp);
+                if notify {
+                    if live && !message.from_me && self.open_chat.as_deref() == Some(chat.as_str())
+                    {
+                        self.announce_accessibility("New message in the open conversation");
+                    }
+                    self.maybe_notify(&chat, &message);
+                    if self.settings.auto_transcribe_voice
+                        && !message.from_me
+                        && matches!(
+                            message.content,
+                            Content::Audio {
+                                voice_note: true,
+                                ..
+                            }
+                        )
+                    {
+                        self.request_transcription(chat, message.id.clone(), false);
+                    }
                 }
             }
             Event::Picked { chat, paths } => {
@@ -7215,8 +7313,8 @@ impl App {
                 account.save_settings();
             }
         }
-        if !self.typing.is_empty() || self.composing {
-            ctx.request_repaint_after(Duration::from_secs(1));
+        if let Some(wait) = self.typing_expiry(now) {
+            ctx.request_repaint_after(wait);
         }
         // A pin that has run out its seven days is no longer on the message,
         // and the worker only speaks when a pin changes. Drop it from the
@@ -10912,6 +11010,31 @@ impl App {
 
     /// Tells the backend whether the person is looking at the app, so the
     /// phone keeps its notifications while they are not.
+    /// How long until the next typing state runs out: our own composing
+    /// state `COMPOSING_TIMEOUT` after the last keystroke, or a contact's
+    /// `TYPING_TIMEOUT` after their last update. `tick` drops each one at
+    /// its frame, so one wake at the deadline replaces a frame every second.
+    fn typing_expiry(&self, now: Instant) -> Option<Duration> {
+        // Both checks are strict, so wake just past the deadline.
+        const PAST: Duration = Duration::from_millis(5);
+        // As in `tick`, which ends composing only in an open chat: a state
+        // it cannot end must not ask for a frame every few milliseconds.
+        let composing = (self.composing && self.open_chat.is_some())
+            .then_some(self.last_keystroke)
+            .flatten()
+            .map(|last| last + COMPOSING_TIMEOUT);
+        let typing = self
+            .typing
+            .values()
+            .flatten()
+            .map(|(_, since)| *since + TYPING_TIMEOUT);
+        composing
+            .into_iter()
+            .chain(typing)
+            .min()
+            .map(|at| at.saturating_duration_since(now) + PAST)
+    }
+
     fn report_presence(&mut self) {
         let looking =
             self.window_focused && !self.window_hidden && !self.power.conditions().display_off;
@@ -11110,6 +11233,7 @@ impl App {
         self.wallpaper_image.sync(wallpaper.as_deref(), &self.waker);
         self.handle_notification_opens();
         self.handle_events();
+        self.forget_vanished_pictures(Instant::now());
         self.handle_chat_links(ctx);
         self.tick(ctx);
         self.tick_audio(ctx);
@@ -11123,6 +11247,22 @@ impl App {
         self.follow_font_atlas(ctx);
         #[cfg(target_os = "windows")]
         self.sync_native_notifications(ctx);
+    }
+
+    /// Forgets remembered profile pictures whose file is gone, in every
+    /// account, so the next lookup fetches them again. The cache folder can
+    /// be emptied while the app runs, and a forgotten path would draw initials
+    /// until a restart.
+    fn forget_vanished_pictures(&mut self, now: Instant) {
+        if now.duration_since(self.pictures_checked) < PICTURE_CHECK {
+            return;
+        }
+        self.pictures_checked = now;
+        for account in &mut self.accounts {
+            for pictures in [&mut account.avatars, &mut account.avatars_full] {
+                pictures.retain(|_, path| path.as_ref().is_none_or(|path| path.is_file()));
+            }
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -12351,13 +12491,21 @@ impl App {
             self.saw_paste_command = false;
             self.paste_was_focused = false;
         }
-        let (paste, text, released, focused, command, plain_paste) = ctx.input(|input| {
+        let (paste, text, released, focused, command, plain_paste, held) = ctx.input(|input| {
             let plain_paste = input.modifiers.command && input.modifiers.shift;
+            let mut held = self.paste_held;
             let text = !plain_paste
-                && input
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, egui::Event::Paste(_)));
+                && input.events.iter().any(|event| match event {
+                    egui::Event::Paste(_) => {
+                        if held {
+                            false
+                        } else {
+                            held = input.modifiers.command;
+                            true
+                        }
+                    }
+                    _ => false,
+                });
             let ordinary_v = self.ordinary_v_down
                 || input.events.iter().any(|event| {
                     matches!(
@@ -12410,6 +12558,7 @@ impl App {
                 input.focused,
                 input.modifiers.command,
                 plain_paste,
+                held,
             )
         });
         let now = ctx.input(|input| input.time);
@@ -12429,6 +12578,17 @@ impl App {
             && (text || self.paste_was_focused)
             && (text || !self.paste_before_release);
         self.paste_was_focused = focused;
+        self.paste_held = held && command;
+        if !command {
+            self.paste_staged = false;
+        }
+        if !requested && self.paste_held && self.paste_staged {
+            ctx.input_mut(|input| {
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Paste(_)))
+            });
+        }
         // egui-winit swallows Ctrl/Cmd+V's press even for an image-only
         // clipboard. A release after an observed command modifier can be that
         // shortcut, including when Ctrl/Cmd was released first. Ordinary typing has a
@@ -12450,6 +12610,8 @@ impl App {
         if released || !focused {
             self.paste_before_release = false;
             self.held_paste_at = None;
+            self.paste_held = false;
+            self.paste_staged = false;
             self.ordinary_v_down = false;
             self.saw_paste_command = false;
         } else if text {
@@ -12490,6 +12652,7 @@ impl App {
             && let Some(contents) = read_clipboard()
         {
             ctx.data_mut(|data| data.insert_temp(frame_id, (frame, true)));
+            self.paste_staged = self.paste_held;
             // A browser can offer both pixels and its source URL, and a file
             // manager both paths and their text. Consume the text before the
             // composer sees it, keeping any existing caption.
@@ -13402,6 +13565,7 @@ mod tests {
             Event::Incoming {
                 chat: "synthetic-open".into(),
                 message: Box::new(incoming.clone()),
+                notify: true,
             },
             true,
         );
@@ -13415,6 +13579,7 @@ mod tests {
                 Event::Incoming {
                     chat: chat.into(),
                     message: Box::new(incoming.clone()),
+                    notify: true,
                 },
                 live,
             );
@@ -13452,6 +13617,7 @@ mod tests {
             Event::Incoming {
                 chat: "synthetic-open".into(),
                 message: Box::new(incoming),
+                notify: true,
             },
             true,
         );
@@ -13491,6 +13657,136 @@ mod tests {
     fn app() -> App {
         let root = std::env::temp_dir().join(format!("zapfast-app-{}", std::process::id()));
         App::headless(AppDirs::under(&root), Settings::default()).0
+    }
+
+    #[test]
+    fn typing_state_wakes_the_window_once_when_it_runs_out() {
+        let mut app = app();
+        let now = Instant::now();
+        let past = Duration::from_millis(5);
+        assert_eq!(app.typing_expiry(now), None);
+        app.typing.insert(
+            "491702222222@s.whatsapp.net".into(),
+            vec![(
+                "491702222222@s.whatsapp.net".into(),
+                now - Duration::from_secs(3),
+            )],
+        );
+        assert_eq!(
+            app.typing_expiry(now),
+            Some(TYPING_TIMEOUT - Duration::from_secs(3) + past)
+        );
+        // Our own composing state runs out sooner.
+        app.open_chat = Some("491702222222@s.whatsapp.net".into());
+        app.composing = true;
+        app.last_keystroke = Some(now - Duration::from_secs(1));
+        assert_eq!(
+            app.typing_expiry(now),
+            Some(COMPOSING_TIMEOUT - Duration::from_secs(1) + past)
+        );
+        // A deadline already passed wakes at once.
+        app.last_keystroke = Some(now - COMPOSING_TIMEOUT * 2);
+        assert_eq!(app.typing_expiry(now), Some(past));
+        // And the tick drops what ran out, leaving nothing to wake for.
+        app.typing.clear();
+        app.tick(&egui::Context::default());
+        assert!(!app.composing);
+        assert_eq!(app.typing_expiry(Instant::now()), None);
+    }
+
+    /// A message ends its sender's typing state, so a lost pause does not
+    /// leave the dots up until `TYPING_TIMEOUT`.
+    #[test]
+    fn a_message_ends_its_senders_typing_state() {
+        let mut app = app();
+        let (backend, events) = Backend::detached();
+        app.backend = backend;
+        let chat = "1@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        app.typing.insert(
+            chat.into(),
+            vec![(chat.into(), Instant::now() - Duration::from_secs(60))],
+        );
+        events
+            .send(Event::Incoming {
+                chat: chat.into(),
+                message: Box::new(message(chat, "m1", crate::util::now())),
+                notify: false,
+            })
+            .unwrap();
+        app.handle_events();
+        assert!(
+            app.typing_in(chat).is_empty(),
+            "the contact's message ended their typing state"
+        );
+    }
+
+    /// In a group, one member's message ends only that member's typing.
+    #[test]
+    fn a_group_message_ends_only_its_senders_typing_state() {
+        let mut app = app();
+        let (backend, events) = Backend::detached();
+        app.backend = backend;
+        let group = "123-456@g.us";
+        let (ada, grace) = ("1@s.whatsapp.net", "2@s.whatsapp.net");
+        app.chats.push(Chat::new(group.into(), "Club".into()));
+        let typer = |id: &str| (id.to_owned(), Instant::now() - Duration::from_secs(60));
+        app.typing
+            .insert(group.into(), vec![typer(ada), typer(grace)]);
+        let mut sent = message(group, "m2", crate::util::now());
+        sent.sender = ada.into();
+        events
+            .send(Event::Incoming {
+                chat: group.into(),
+                message: Box::new(sent),
+                notify: true,
+            })
+            .unwrap();
+        app.handle_events();
+        let typers = app.typing_in(group);
+        assert_eq!(typers.len(), 1);
+        assert_eq!(typers[0].0, grace);
+    }
+
+    /// A group chatstate that arrived under an unknown privacy id is renamed
+    /// to the phone number when the next message teaches the mapping.
+    #[test]
+    fn a_learned_mapping_renames_typing_before_the_message_ends_it() {
+        let mut app = app();
+        let group = "123-456@g.us";
+        let (lid, pn) = ("200000000000001@lid", "15550000000@s.whatsapp.net");
+        app.chats.push(Chat::new(group.into(), "Club".into()));
+        app.apply_backend_event(
+            Event::Typing {
+                chat: group.into(),
+                sender: lid.into(),
+                composing: true,
+            },
+            true,
+        );
+        assert_eq!(app.typing_in(group)[0].0, lid);
+        app.apply_backend_event(
+            Event::BlocklistMapped {
+                from: lid.into(),
+                to: pn.into(),
+                chats: app.chats.clone(),
+                state: app.blocklist.clone(),
+            },
+            true,
+        );
+        assert_eq!(app.typing_in(group)[0].0, pn);
+        app.typing.get_mut(group).unwrap()[0].1 = Instant::now() - Duration::from_secs(60);
+        let mut sent = message(group, "m3", crate::util::now());
+        sent.sender = pn.into();
+        app.apply_backend_event(
+            Event::Incoming {
+                chat: group.into(),
+                message: Box::new(sent),
+                notify: true,
+            },
+            true,
+        );
+        assert!(app.typing_in(group).is_empty());
     }
 
     #[test]
@@ -13811,6 +14107,7 @@ mod tests {
             .send(Event::Incoming {
                 chat: chat.into(),
                 message: Box::new(incoming.clone()),
+                notify: true,
             })
             .unwrap();
         app.handle_events();
@@ -15832,6 +16129,51 @@ mod tests {
         );
     }
 
+    /// A picture whose file is deleted while the app runs, as when the cache
+    /// folder is emptied, is fetched again instead of drawn as initials until
+    /// a restart. Both sizes are.
+    #[test]
+    fn a_picture_gone_from_the_cache_is_fetched_again() {
+        let mut app = app();
+        let (backend, mut commands, _events) = Backend::recording_with_events();
+        app.backend = backend;
+        let dir = tempfile::tempdir().unwrap();
+        let group = "fixture@g.us";
+        let path = dir.path().join("fixture.jpg");
+        std::fs::write(&path, b"picture").unwrap();
+        app.avatars.insert(group.into(), Some(path.clone()));
+        app.avatars_full.insert(group.into(), Some(path.clone()));
+        assert_eq!(app.avatar(group), Some(path.clone()));
+        assert_eq!(app.avatar_full(group), Some(path.clone()));
+        assert!(
+            commands.try_recv().is_err(),
+            "a picture on disk is not fetched"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let start = app.pictures_checked;
+        app.forget_vanished_pictures(start + PICTURE_CHECK / 2);
+        assert_eq!(
+            app.avatar(group),
+            Some(path.clone()),
+            "lookups never touch the disk; only the periodic check does"
+        );
+        app.forget_vanished_pictures(start + PICTURE_CHECK);
+        assert_eq!(app.avatar(group), None);
+        assert_eq!(app.avatar_full(group), None);
+        for full in [false, true] {
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::FetchAvatar { id, full: asked, .. }) if id == group && asked == full
+            ));
+        }
+        assert_eq!(app.avatar(group), None);
+        assert_eq!(app.avatar_full(group), None);
+        assert!(
+            commands.try_recv().is_err(),
+            "a picture already asked for is not asked for again"
+        );
+    }
+
     #[test]
     fn locked_local_picture_actions_never_open_picker_or_change_disk() {
         let directory = tempfile::tempdir().unwrap();
@@ -16965,6 +17307,28 @@ mod tests {
             "a clipboard change before release must not stage an unrelated image"
         );
         assert!(app.pending.is_empty());
+    }
+
+    /// Holding Ctrl+V past the keyboard's repeat delay sends the press again,
+    /// and egui-winit turns each repeat into another `Paste`.
+    #[test]
+    fn a_held_paste_shortcut_stages_a_file_once() {
+        let (mut app, ctx) = clipboard_app();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mp4");
+        std::fs::write(&path, b"fixture").unwrap();
+        let file = Some(vec![path]);
+        let paste = || egui::Event::Paste("file:///clip.mp4".into());
+        clipboard_frame_with_files(&mut app, &ctx, vec![paste()], file.clone(), false);
+        // Key repeat: the shortcut is still held, V was never released.
+        clipboard_frame_with_files(&mut app, &ctx, vec![paste()], file.clone(), false);
+        clipboard_frame_with_files(&mut app, &ctx, vec![paste(), paste()], file.clone(), false);
+        clipboard_frame_with_files(&mut app, &ctx, vec![paste_release()], file.clone(), false);
+        assert_eq!(app.pending.len(), 1, "one press, one attachment");
+        assert_eq!(app.composer, "caption", "repeats must not type the path");
+        // The next press is a paste of its own.
+        clipboard_frame_with_files(&mut app, &ctx, vec![paste()], file.clone(), false);
+        assert_eq!(app.pending.len(), 2);
     }
 
     #[test]
@@ -20306,6 +20670,7 @@ mod tests {
             .send(Event::Incoming {
                 chat: chat.into(),
                 message: Box::new(first),
+                notify: true,
             })
             .unwrap();
         app.handle_events();
@@ -20325,6 +20690,7 @@ mod tests {
             .send(Event::Incoming {
                 chat: chat.into(),
                 message: Box::new(second),
+                notify: true,
             })
             .unwrap();
         app.handle_events();

@@ -642,7 +642,7 @@ fn tabular_family(weight: fastframe_fonts::Weight) -> egui::FontFamily {
 /// Installs fonts, icons, and base style.
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
-    egui_extras::install_image_loaders(ctx);
+    crate::bounded_image::install(ctx);
     crate::image_cache::install_preview_limit(ctx);
     crate::image_cache::install(ctx);
     // Served by a loader that never forgets them, so `reduce_texture_memory`
@@ -818,6 +818,7 @@ fn install_fonts(ctx: &egui::Context) {
     add_atlas_marker(&mut fonts);
     text_rendering().apply_to(&mut fonts);
     ctx.set_fonts(fonts);
+    crate::markup::fonts_changed(ctx);
 }
 
 /// Monotonic atlas marker so [`rebuild_font_atlas`] always produces distinct font

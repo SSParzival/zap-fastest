@@ -107,6 +107,18 @@ impl EarlyEvents {
         self.reactions.push_back(reaction);
     }
 
+    /// Fast check before reading the message from the archive: during history
+    /// sync almost no message has an early read or reaction waiting.
+    pub(super) fn has_pending(&self, chat: &str, id: &str) -> bool {
+        self.reads
+            .iter()
+            .any(|read| read.chat == chat && read.id == id)
+            || self
+                .reactions
+                .iter()
+                .any(|reaction| reaction.chat == chat && reaction.target == id)
+    }
+
     /// Whether the phone read this message before we had it, and if so
     /// whether it played it too.
     /// A privacy id's chat moved under its phone number can leave two

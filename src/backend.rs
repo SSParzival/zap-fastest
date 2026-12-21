@@ -1394,10 +1394,14 @@ pub enum Event {
         chat: ChatId,
         paths: Vec<PathBuf>,
     },
-    /// Live incoming message for desktop notification.
+    /// Live incoming message, for desktop notification when `notify` and
+    /// for ending its sender's typing state either way.
     Incoming {
         chat: ChatId,
         message: Box<Message>,
+        /// Whether it should raise a notification: unread, and not replayed
+        /// during history sync.
+        notify: bool,
     },
     /// Contacts loaded or changed, each the worker's own allocation rather
     /// than a copy, which the window keeps as it is (`model::Contacts`).

@@ -4095,8 +4095,8 @@ mod tests {
         assert!(shapes.iter().any(|shape| contains_number(&shape.shape)));
     }
 
-    /// Two contacts typing in the open group keep the window drawing every
-    /// refresh, but only about ten times a second while a screen reader is
+    /// Two contacts typing in the open group keep the window drawing about
+    /// 30 times a second, and only about ten while a screen reader is
     /// attached: at the display's rate its thread could not answer the
     /// reader's window messages in time.
     #[test]
@@ -4161,7 +4161,10 @@ mod tests {
         };
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
             let (plain, causes) = run(false, theme);
-            assert_eq!(plain, std::time::Duration::ZERO, "{causes:?}");
+            assert!(
+                plain.abs_diff(crate::motion::LOOP_FRAME) < std::time::Duration::from_millis(1),
+                "{plain:?}: {causes:?}"
+            );
             assert!(from_the_dots(&causes), "{causes:?}");
             let (stepped, causes) = run(true, theme);
             assert!(

@@ -95,10 +95,19 @@ pub fn paint_rect(ui: &egui::Ui, rect: Rect, look: &Look) {
     }
 }
 
+/// How far a doodle line's luma stands below a light background, as in
+/// WhatsApp Web's default light wallpaper: its beige doodle tile (ink
+/// rgb(156, 105, 72)) at opacity 0.1 over #F5F1EB.
+const DARK_INK_STEP: f32 = 12.8;
+/// How far a doodle line's luma stands above a dark background, as in
+/// WhatsApp Web's default dark wallpaper: its white doodle tile at opacity
+/// 0.06 over #161717.
+const LIGHT_INK_STEP: f32 = 14.0;
+
 /// The doodles' tint over `background`: whichever of near-black or white
 /// stands further from it, as opaque as it takes to differ from the
-/// background by a fixed step. Any theme colour then shows the doodles about
-/// as faintly as WhatsApp's own colours do, mid-tones included.
+/// background by WhatsApp's own step. Any theme colour then shows the doodles
+/// as faintly as WhatsApp's default wallpapers do, mid-tones included.
 pub fn doodle_ink(background: Color32) -> Color32 {
     const DARK_INK: u8 = 30;
     const LIGHT_INK: u8 = 255;
@@ -106,13 +115,23 @@ pub fn doodle_ink(background: Color32) -> Color32 {
         + 0.7152 * f32::from(background.g())
         + 0.0722 * f32::from(background.b());
     let (ink, step) = if luma - f32::from(DARK_INK) > f32::from(LIGHT_INK) - luma {
-        (DARK_INK, 23.2)
+        (DARK_INK, -DARK_INK_STEP)
     } else {
-        (LIGHT_INK, 38.0)
+        (LIGHT_INK, LIGHT_INK_STEP)
     };
-    let distance = (luma - f32::from(ink)).abs().max(1.0);
-    let alpha = (step / distance).clamp(0.1, 0.4);
-    Color32::from_rgba_unmultiplied(ink, ink, ink, (alpha * 255.0).round() as u8)
+    // The ink chosen is always the further one, at least half of 225 away,
+    // so the alpha stays under a tenth.
+    let ideal = step / (f32::from(ink) - luma) * 255.0;
+    // egui stores and blends the tint premultiplied, rounded to a byte, so a
+    // step this small is kept by whichever neighbouring alpha draws closer.
+    let tint = |alpha: f32| Color32::from_rgba_unmultiplied(ink, ink, ink, alpha as u8);
+    let drawn = |tint: Color32| f32::from(tint.r()) - f32::from(tint.a()) / 255.0 * luma;
+    let (lower, upper) = (tint(ideal.floor()), tint(ideal.ceil()));
+    if (drawn(lower) - step).abs() <= (drawn(upper) - step).abs() {
+        lower
+    } else {
+        upper
+    }
 }
 
 /// The part of an image of `image` size that covers `area` while keeping its
@@ -510,43 +529,57 @@ mod tests {
         close(cover_uv(vec2(10.0, 10.0), vec2(0.0, 0.0)), full);
     }
 
+    fn luma(r: f32, g: f32, b: f32) -> f32 {
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// How far a doodle line's luma moves from `background` once its tint is
+    /// drawn over it as egui draws it: premultiplied, blended in gamma space.
+    fn doodle_step(background: Color32) -> f32 {
+        let tint = doodle_ink(background);
+        let alpha = f32::from(tint.a()) / 255.0;
+        let over = |channel: u8, tint: u8| f32::from(tint) + f32::from(channel) * (1.0 - alpha);
+        let before = luma(
+            f32::from(background.r()),
+            f32::from(background.g()),
+            f32::from(background.b()),
+        );
+        let after = luma(
+            over(background.r(), tint.r()),
+            over(background.g(), tint.g()),
+            over(background.b(), tint.b()),
+        );
+        after - before
+    }
+
     #[test]
-    fn doodles_show_on_every_background() {
+    fn doodles_show_equally_faintly_on_every_background() {
         for level in 0..=255u8 {
             for background in [
                 Color32::from_rgb(level, level, level),
                 Color32::from_rgb(level, 0, 0),
                 Color32::from_rgb(0, level, level / 2),
             ] {
-                let ink = doodle_ink(background).to_srgba_unmultiplied();
-                let alpha = f32::from(ink[3]) / 255.0;
-                let over = |channel: u8, ink: u8| {
-                    f32::from(channel) * (1.0 - alpha) + f32::from(ink) * alpha
-                };
-                let luma = |r: f32, g: f32, b: f32| 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                let before = luma(
+                let step = doodle_step(background);
+                let light = luma(
                     f32::from(background.r()),
                     f32::from(background.g()),
                     f32::from(background.b()),
-                );
-                let after = luma(
-                    over(background.r(), ink[0]),
-                    over(background.g(), ink[1]),
-                    over(background.b(), ink[2]),
-                );
+                ) > 142.5;
+                let expected = if light {
+                    -DARK_INK_STEP
+                } else {
+                    LIGHT_INK_STEP
+                };
                 assert!(
-                    (after - before).abs() >= 20.0,
-                    "doodles fade into {background:?}: {before} to {after}"
+                    (step - expected).abs() <= 1.5,
+                    "doodle step on {background:?}: {step} vs {expected}"
                 );
             }
         }
-        // WhatsApp's own light and dark defaults keep their familiar look.
-        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(245, 241, 235))), 28);
-        assert_eq!(ink_alpha(doodle_ink(Color32::from_rgb(22, 23, 23))), 42);
-    }
-
-    fn ink_alpha(ink: Color32) -> u8 {
-        ink.to_srgba_unmultiplied()[3]
+        // WhatsApp's own light and dark defaults stay faint.
+        assert!(doodle_step(Color32::from_rgb(245, 241, 235)) < -11.0);
+        assert!(doodle_step(Color32::from_rgb(22, 23, 23)) > 12.0);
     }
 
     fn write_image(path: &Path, width: u32, height: u32) {
