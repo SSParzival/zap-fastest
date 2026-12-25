@@ -13388,8 +13388,7 @@ fn looks_like_svg(bytes: &[u8], mime_hint: Option<&str>) -> bool {
 
 fn decode_svg_clipboard_image(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let options = resvg::usvg::Options::default();
-    let tree =
-        resvg::usvg::Tree::from_data(bytes, &options).map_err(|error| error.to_string())?;
+    let tree = resvg::usvg::Tree::from_data(bytes, &options).map_err(|error| error.to_string())?;
     let size = tree.size();
     let (src_w, src_h) = (size.width(), size.height());
     if !src_w.is_finite() || !src_h.is_finite() || src_w <= 0.0 || src_h <= 0.0 {
@@ -13457,7 +13456,11 @@ fn decode_clipboard_image(
     if rgba.width() == 0 || rgba.height() == 0 {
         return Err("clipboard image has zero dimension".to_owned());
     }
-    Ok((rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
+    Ok((
+        rgba.width() as usize,
+        rgba.height() as usize,
+        rgba.into_raw(),
+    ))
 }
 
 #[cfg(test)]
@@ -13485,9 +13488,7 @@ fn extract_html_data_uri_image(html_bytes: &[u8]) -> Option<(usize, usize, Vec<u
         }
         let start = offset + pos;
         let rest = &html[start..];
-        let end = rest
-            .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ')'))
-            .unwrap_or(rest.len());
+        let end = rest.find(['"', '\'', '<', '>', ')']).unwrap_or(rest.len());
         let uri = &rest[..end];
         offset = start + end.max(1);
 
@@ -13506,10 +13507,12 @@ fn extract_html_data_uri_image(html_bytes: &[u8]) -> Option<(usize, usize, Vec<u
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
             .collect();
-        let decoded_bytes = base64::engine::general_purpose::STANDARD
+        let Ok(decoded_bytes) = base64::engine::general_purpose::STANDARD
             .decode(&cleaned)
             .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
-            .ok()?;
+        else {
+            continue;
+        };
         if let Ok(image) = decode_clipboard_image(&decoded_bytes, mime) {
             return Some(image);
         }
@@ -13583,6 +13586,21 @@ mod native_clipboard_tests {
         // Remote or local file URLs in HTML are never fetched or opened.
         assert!(extract_html_data_uri_image(br#"<img src="https://example.org/a.png">"#).is_none());
         assert!(extract_html_data_uri_image(br#"<img src="file:///etc/passwd">"#).is_none());
+    }
+
+    #[test]
+    fn html_data_uri_image_skips_malformed_uris_before_valid_image() {
+        use base64::Engine;
+
+        let rgba = image::RgbaImage::from_raw(1, 1, vec![99, 88, 77, 255]).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        rgba.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png.get_ref());
+        let html = format!(
+            r#"<html><body><img src="data:image/png;base64,!!!not-valid-base64!!!"><img src="data:image/png;base64,bm90aW1hZ2U="><img src="data:image/png;base64,{b64}"></body></html>"#
+        );
+        let (w, h, pixels) = extract_html_data_uri_image(html.as_bytes()).unwrap();
+        assert_eq!((w, h, pixels), (1, 1, vec![99, 88, 77, 255]));
     }
 
     #[test]

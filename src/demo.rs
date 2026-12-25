@@ -17937,20 +17937,15 @@ mod picture_edge_tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // Wait for the actual decode before measuring stability. A fixed
-        // sleep can expire before the loader runs on a busy CI host.
-        let uri = crate::util::image_uri(&photo);
+        // Wait for the bubble's fitted decode to land before measuring
+        // stability. Waiting on the plain file URI does not cover the fitted
+        // URI drawn by the conversation bubble, so a slow CI host can deliver
+        // it late during the stability check.
+        let pixels_id = egui::Id::new(("picture-pixels", &photo));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             frame(&mut app);
-            if matches!(
-                ctx.try_load_texture(
-                    &uri,
-                    egui::TextureOptions::default(),
-                    egui::SizeHint::default()
-                ),
-                Ok(egui::load::TexturePoll::Ready { .. })
-            ) {
+            if ctx.data(|data| data.get_temp::<egui::Vec2>(pixels_id).is_some()) {
                 break;
             }
             assert!(
