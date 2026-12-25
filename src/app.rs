@@ -170,6 +170,82 @@ const VOICE_FETCH_HOLD: Duration = Duration::from_secs(10);
 /// How often remembered profile pictures are checked against the disk. The
 /// check runs here, not in the per-frame lookups, so repaints never wait on it.
 pub(crate) const PICTURE_CHECK: Duration = Duration::from_secs(5);
+
+/// One account's cached profile pictures to verify against the disk.
+type AccountPictures = (AccountId, Vec<(String, bool, PathBuf)>);
+
+/// Outcome of a background vanished-picture sweep: completion time and
+/// per-account entries whose files vanished.
+type PictureCheckResult = (Instant, Vec<AccountPictures>);
+
+/// Whether a `std::fs::metadata` result means a cached picture file vanished.
+/// Only `NotFound` or a non-file entry counts as vanished; transient I/O or
+/// permission errors keep the cached entry instead of triggering a refetch storm.
+fn picture_vanished(metadata: std::io::Result<bool>) -> bool {
+    match metadata {
+        Ok(is_file) => !is_file,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Lazily spawned background worker that checks cached profile pictures against
+/// the disk off the UI thread, keeping at most one sweep in flight at a time.
+struct PictureChecker {
+    tx: std::sync::mpsc::Sender<Vec<AccountPictures>>,
+    rx: std::sync::mpsc::Receiver<PictureCheckResult>,
+    /// Keys updated on the UI thread while a sweep is in flight (`Some`), so
+    /// stale results cannot clobber freshly downloaded same-path replacements.
+    in_flight: Option<HashSet<(AccountId, String, bool)>>,
+}
+
+impl PictureChecker {
+    fn spawn(waker: Waker) -> Option<Self> {
+        let (work_tx, work_rx) = std::sync::mpsc::channel::<Vec<AccountPictures>>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<PictureCheckResult>();
+        match std::thread::Builder::new()
+            .name("picture-check".into())
+            .spawn(move || {
+                while let Ok(batch) = work_rx.recv() {
+                    let mut vanished = Vec::new();
+                    for (account, entries) in batch {
+                        let missing: Vec<_> = entries
+                            .into_iter()
+                            .filter(|(_, _, path)| {
+                                picture_vanished(std::fs::metadata(path).map(|m| m.is_file()))
+                            })
+                            .collect();
+                        if !missing.is_empty() {
+                            vanished.push((account, missing));
+                        }
+                    }
+                    let found = !vanished.is_empty();
+                    let finished = Instant::now();
+                    if done_tx.send((finished, vanished)).is_err() {
+                        break;
+                    }
+                    if found {
+                        waker.wake();
+                    }
+                }
+            }) {
+            Ok(_) => Some(Self {
+                tx: work_tx,
+                rx: done_rx,
+                in_flight: None,
+            }),
+            Err(error) => {
+                log::warn!("failed to spawn picture-check thread: {error}");
+                None
+            }
+        }
+    }
+
+    fn note_updated(&mut self, account: AccountId, key: String, full: bool) {
+        if let Some(updated) = &mut self.in_flight {
+            updated.insert((account, key, full));
+        }
+    }
+}
 /// How long the zoom and display scale hold still before the font atlas is
 /// rebuilt for them, so a drag between displays or a run of zoom steps
 /// rebuilds it once.
@@ -237,8 +313,8 @@ pub struct Conversation {
     /// Only then is reaching its top their ask for older messages: the unread
     /// divider also leaves the view near the top of a short chat.
     pub(crate) reader_moved: bool,
-    /// Messages taken out of view while their deletion for me waits out the
-    /// undo grace and WhatsApp's answer, by id, to put back on an undo.
+    /// Messages taken out of view while their deletion for me waits for
+    /// WhatsApp's answer, so history merges cannot bring them back.
     pub(crate) deleting: HashMap<String, Message>,
 }
 
@@ -350,14 +426,6 @@ impl Conversation {
         if let Some(index) = self.messages.iter().position(|row| row.id == id) {
             let row = self.messages.remove(index);
             self.deleting.insert(id.to_owned(), row);
-        }
-    }
-
-    /// Puts a message whose deletion was undone or never sent back in place.
-    fn restore_deleting(&mut self, id: &str) {
-        if let Some(row) = self.deleting.remove(id) {
-            self.messages.push(row);
-            self.sort();
         }
     }
 
@@ -558,6 +626,8 @@ pub struct App {
     pub scroll_chats_to_top: bool,
     /// When remembered profile pictures were last checked against the disk.
     pictures_checked: Instant,
+    /// Lazily spawned background worker checking vanished profile picture files.
+    picture_checker: Option<PictureChecker>,
     pub composer: String,
     pub(crate) emoticon_undo: Option<EmoticonUndo>,
     composer_mentions: Vec<ComposerMention>,
@@ -1443,6 +1513,7 @@ impl App {
             custom_emoji_pending: None,
             scroll_chats_to_top: false,
             pictures_checked: Instant::now(),
+            picture_checker: None,
             composer: String::new(),
             emoticon_undo: None,
             composer_mentions: Vec::new(),
@@ -3020,6 +3091,7 @@ impl App {
     /// locked chat this discards the draft, because there is nothing left to
     /// send it to, and it clears `last_chat` so a restart does not reopen it.
     fn forget_chat(&mut self, id: &str) {
+        self.forward_titles.borrow_mut().clear();
         let generation = self
             .private_reply_generations
             .get(id)
@@ -3282,23 +3354,39 @@ impl App {
         !chat.name.trim().is_empty() && (chat.name != "Group" || chat.group_subject_known)
     }
 
-    /// Resolves the chat-list title.
-    pub fn chat_title(&self, chat: &Chat) -> String {
-        if chat.is_group() && !self.group_subject_known(chat) {
-            let participants = self.participant_names(chat);
-            return if participants.is_empty() {
-                "Group".to_owned()
-            } else {
-                participants
-            };
+    /// The chat's title without formatting a phone number for a chat with no
+    /// name. Search and off-screen rows use this so letter searches never
+    /// parse thousands of unsaved numbers every frame.
+    pub(crate) fn chat_title_without_phone(&self, chat: &Chat) -> Option<String> {
+        if chat.is_group() {
+            if !self.group_subject_known(chat) {
+                let participants = self.participant_names(chat);
+                return Some(if participants.is_empty() {
+                    "Group".to_owned()
+                } else {
+                    participants
+                });
+            }
+            return Some(chat.name.clone());
         }
         if self.me.as_deref() == Some(chat.id.as_str()) {
-            return self.self_title();
+            return Some(self.self_title());
         }
-        if chat.is_group() {
-            return chat.name.clone();
+        if let Some(name) = self.person_name_without_phone(&chat.id, None, Some(chat)) {
+            return Some(name);
         }
-        self.person_name_of(&chat.id, None, Some(chat))
+        match crate::model::phone_of(&chat.id) {
+            Some(_) => None,
+            None => Some("Unknown".to_owned()),
+        }
+    }
+
+    /// Resolves the chat-list title.
+    pub fn chat_title(&self, chat: &Chat) -> String {
+        if let Some(title) = self.chat_title_without_phone(chat) {
+            return title;
+        }
+        crate::util::phone(chat.phone().unwrap_or_default())
     }
 
     pub fn chat_title_of(&self, id: &str) -> String {
@@ -3354,6 +3442,23 @@ impl App {
 
     /// Resolves a title without looking up a chat the caller already has.
     fn person_name_of(&self, id: &str, hint: Option<&str>, chat: Option<&Chat>) -> String {
+        if let Some(name) = self.person_name_without_phone(id, hint, chat) {
+            return name;
+        }
+        match crate::model::phone_of(id) {
+            Some(digits) => crate::util::phone(digits),
+            None => "Unknown".to_owned(),
+        }
+    }
+
+    /// The saved, profile or stored chat name, or `None` when the title would
+    /// fall back to formatting the phone number.
+    pub(crate) fn person_name_without_phone(
+        &self,
+        id: &str,
+        hint: Option<&str>,
+        chat: Option<&Chat>,
+    ) -> Option<String> {
         let contact = self.contacts.get(id);
         let present = |name: Option<&str>| name.filter(|name| !name.is_empty()).map(str::to_owned);
         let saved = present(contact.and_then(|contact| contact.full_name.as_deref()));
@@ -3361,18 +3466,15 @@ impl App {
             .or_else(|| present(hint));
         // Saved names first, as WhatsApp does; a profile name wears a tilde.
         if let Some(name) = saved.or_else(|| called.map(|name| format!("~{name}"))) {
-            return name;
+            return Some(name);
         }
         if let Some(chat) = chat.or_else(|| self.chat(id))
             && !chat.name.is_empty()
             && !crate::model::is_number_only(&chat.name)
         {
-            return chat.name.clone();
+            return Some(chat.name.clone());
         }
-        match crate::model::phone_of(id) {
-            Some(digits) => crate::util::phone(digits),
-            None => "Unknown".to_owned(),
-        }
+        None
     }
 
     /// Resolves message mentions for markup.
@@ -3676,8 +3778,15 @@ impl App {
                 // not a query to match.
                 (self.locked_folder && !self.chat_lock_authenticated())
                     || needle.is_empty()
-                    || self.name_matches(&self.chat_title(chat), &needle)
-                    || chat.phone().is_some_and(|phone| phone.contains(&needle))
+                    || match self.chat_title_without_phone(chat) {
+                        Some(title) => {
+                            self.name_matches(&title, &needle)
+                                || chat.phone().is_some_and(|phone| phone.contains(&needle))
+                        }
+                        None => chat
+                            .phone()
+                            .is_some_and(|phone| crate::util::phone_title_matches(phone, &needle)),
+                    }
                     || chat
                         .last
                         .as_ref()
@@ -3797,6 +3906,7 @@ impl App {
     /// Registers an existing profile picture, used by demo data.
     pub fn adopt_avatar(&mut self, id: &str, path: PathBuf) {
         self.avatars.insert(id.to_owned(), Some(path));
+        self.note_avatar_updated(id, false);
     }
 
     pub fn avatar(&mut self, id: &str) -> Option<PathBuf> {
@@ -4274,6 +4384,7 @@ impl App {
                 about,
             } => {
                 self.me = Some(id);
+                self.forward_titles.borrow_mut().clear();
                 self.me_lid = lid;
                 self.me_name = name;
                 self.me_about = about;
@@ -4366,6 +4477,7 @@ impl App {
             }
             Event::Chats(chats) => {
                 self.chats_loaded = true;
+                self.forward_titles.borrow_mut().clear();
                 for chat in &chats {
                     if chat.unread == 0 {
                         self.clear_chat_notifications(&chat.id);
@@ -4644,6 +4756,7 @@ impl App {
             Event::MessageUpdated(message) => self.message_updated(*message, false),
             Event::MessageRequeued(message) => self.message_updated(*message, true),
             Event::Contacts(contacts) => {
+                self.forward_titles.borrow_mut().clear();
                 // The worker's own allocations: kept, never copied.
                 for contact in contacts {
                     self.contacts.insert(contact);
@@ -4678,6 +4791,7 @@ impl App {
                 self.presence.insert(id, Presence { online, last_seen });
             }
             Event::Avatar { id, full, path } => {
+                self.note_avatar_updated(&id, full);
                 if full {
                     self.avatar_full_requests.remove(&id);
                     self.avatars_full.insert(id, path);
@@ -5613,6 +5727,7 @@ impl App {
                 self.in_app_notifications
                     .retain(|notification| notification.target.account != account);
                 self.chats.clear();
+                self.forward_titles.borrow_mut().clear();
                 self.chats_loaded = false;
                 self.conversations.clear();
                 self.left_chats.clear();
@@ -5704,6 +5819,16 @@ impl App {
                 self.actions.push(Action::CloseChat);
             } else {
                 self.open_chat = None;
+            }
+        }
+        if !self.forward_titles.borrow().is_empty() {
+            if chat.is_group() {
+                self.forward_titles.borrow_mut().remove(&chat.id);
+            } else if self.chat(&chat.id).is_none_or(|old| old.name != chat.name) {
+                self.forward_titles.borrow_mut().retain(|id, _| {
+                    id != &chat.id
+                        && crate::model::ChatKind::from_id(id) != crate::model::ChatKind::Group
+                });
             }
         }
         match self.chats.iter_mut().find(|known| known.id == chat.id) {
@@ -8630,6 +8755,7 @@ impl App {
                 self.follow_sent_chat();
                 self.dialog = None;
                 self.forward_search.clear();
+                self.forward_titles.borrow_mut().clear();
                 self.forward_recipients.clear();
                 self.forward_reviewing = false;
                 self.forward_limit = crate::model::FORWARD_LIMIT;
@@ -8696,6 +8822,7 @@ impl App {
 
                 self.dialog = None;
                 self.forward_search.clear();
+                self.forward_titles.borrow_mut().clear();
                 self.forward_recipients.clear();
                 self.forward_reviewing = false;
                 self.forward_limit = crate::model::FORWARD_LIMIT;
@@ -8908,16 +9035,16 @@ impl App {
                 self.backend.send(Command::Revoke { chat, id });
             }
             Action::DeleteForMe { chat, id } => {
-                // The row leaves the view now; the archive keeps it until
-                // WhatsApp accepts the deletion, and an undo puts it back.
-                // `Event::MessageDeleted` drops it and prunes the selection.
+                // The row leaves the view immediately and deletion dispatches
+                // right away without an undo grace toast; the archive keeps it
+                // until WhatsApp accepts and `Event::MessageDeleted` drops it.
+                if matches!(self.link, LinkStatus::LoggedOut) {
+                    return;
+                }
                 if let Some(conversation) = self.conversations.get_mut(&chat) {
                     conversation.hide_deleting(&id);
                 }
-                self.schedule_undo(
-                    crate::undo::Operation::DeleteMessage { chat, id },
-                    "Deletion scheduled",
-                );
+                self.backend.send(Command::DeleteLocal { chat, id });
             }
             Action::UndoToast(token) => self.undo_toast(token),
             Action::Attach => {
@@ -9672,6 +9799,7 @@ impl App {
                 self.dialog = None;
                 self.invite = None;
                 self.forward_search.clear();
+                self.forward_titles.borrow_mut().clear();
                 self.forward_recipients.clear();
                 self.forward_reviewing = false;
                 self.forward_limit = crate::model::FORWARD_LIMIT;
@@ -10147,6 +10275,9 @@ impl App {
             Action::SetInterfaceLanguage(choice) => {
                 self.settings.interface_language = choice;
                 self.locale = crate::i18n::resolve(choice);
+                for account in &self.accounts {
+                    account.forward_titles.borrow_mut().clear();
+                }
                 self.mark_settings_dirty();
             }
             Action::SetCustomTheme(filename) => {
@@ -10859,34 +10990,19 @@ impl App {
             return;
         };
         self.toasts.retain(|toast| toast.undo != Some(token));
-        if let crate::undo::Operation::DeleteMessage { chat, id } = &pending.operation {
-            self.restore_deleting(&pending.account, chat, id);
-        }
-        if let crate::undo::Operation::ArchiveChat {
+        let crate::undo::Operation::ArchiveChat {
             chat,
             before,
             after,
-        } = pending.operation
-            && let Some(account) = self
-                .accounts
-                .iter_mut()
-                .find(|account| account.id == pending.account)
+        } = pending.operation;
+        if let Some(account) = self
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == pending.account)
             && let Some(known) = account.chats.iter_mut().find(|known| known.id == chat)
             && known.archived == after
         {
             known.archived = before;
-        }
-    }
-
-    /// Shows again a message whose pending deletion will not be sent.
-    fn restore_deleting(&mut self, account: &AccountId, chat: &str, id: &str) {
-        if let Some(conversation) = self
-            .accounts
-            .iter_mut()
-            .find(|known| &known.id == account)
-            .and_then(|known| known.conversations.get_mut(chat))
-        {
-            conversation.restore_deleting(id);
         }
     }
 
@@ -10902,15 +11018,9 @@ impl App {
                 continue;
             };
             if matches!(account.link, LinkStatus::LoggedOut) {
-                if let crate::undo::Operation::DeleteMessage { chat, id } = &pending.operation {
-                    self.restore_deleting(&pending.account, chat, id);
-                }
                 continue;
             }
             match pending.operation {
-                crate::undo::Operation::DeleteMessage { chat, id } => {
-                    account.backend.send(Command::DeleteLocal { chat, id })
-                }
                 crate::undo::Operation::ArchiveChat {
                     chat,
                     before,
@@ -10922,11 +11032,6 @@ impl App {
         if let Some(deadline) = self.undo.next_deadline() {
             ctx.request_repaint_after(deadline.saturating_duration_since(now));
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expire_undo_for_test(&mut self, ctx: &egui::Context) {
-        self.flush_undo(Instant::now() + crate::undo::GRACE, ctx);
     }
 
     pub fn toast_error(&mut self, message: impl Into<String>) {
@@ -11249,19 +11354,125 @@ impl App {
         self.sync_native_notifications(ctx);
     }
 
+    /// Whether a background check for vanished profile pictures is in flight.
+    fn picture_check_in_flight(&self) -> bool {
+        self.picture_checker
+            .as_ref()
+            .is_some_and(|checker| checker.in_flight.is_some())
+    }
+
+    /// Records that a profile picture entry on the current account changed
+    /// while a background check may be inspecting its path on disk.
+    fn note_avatar_updated(&mut self, key: &str, full: bool) {
+        if self.picture_check_in_flight() {
+            let account = self.account().id.clone();
+            if let Some(checker) = &mut self.picture_checker {
+                checker.note_updated(account, key.to_owned(), full);
+            }
+        }
+    }
+
+    /// Drains any completed background check for vanished profile pictures.
+    fn drain_vanished_pictures(&mut self) {
+        let Some(checker) = self.picture_checker.as_mut() else {
+            return;
+        };
+        if checker.in_flight.is_none() {
+            return;
+        }
+        match checker.rx.try_recv() {
+            Ok((finished, vanished)) => {
+                let updated = checker.in_flight.take().unwrap_or_default();
+                self.pictures_checked = self.pictures_checked.max(finished);
+                self.apply_vanished_pictures(vanished, &updated);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                log::warn!("picture-check thread disconnected unexpectedly");
+                self.picture_checker = None;
+            }
+        }
+    }
+
+    /// Removes vanished profile picture entries that were not updated while
+    /// the check was in flight and still point to the vanished path.
+    fn apply_vanished_pictures(
+        &mut self,
+        vanished: Vec<AccountPictures>,
+        updated: &HashSet<(AccountId, String, bool)>,
+    ) {
+        for (account_id, entries) in vanished {
+            let Some(account) = self
+                .accounts
+                .iter_mut()
+                .find(|account| account.id == account_id)
+            else {
+                continue;
+            };
+            for (key, full, path) in entries {
+                if !updated.is_empty() && updated.contains(&(account_id.clone(), key.clone(), full))
+                {
+                    continue;
+                }
+                let pictures = if full {
+                    &mut account.avatars_full
+                } else {
+                    &mut account.avatars
+                };
+                if matches!(
+                    pictures.get(&key),
+                    Some(Some(current)) if *current == path
+                ) {
+                    pictures.remove(&key);
+                }
+            }
+        }
+    }
+
     /// Forgets remembered profile pictures whose file is gone, in every
     /// account, so the next lookup fetches them again. The cache folder can
     /// be emptied while the app runs, and a forgotten path would draw initials
     /// until a restart.
+    ///
+    /// Disk checks run on a lazily spawned background thread with at most one
+    /// check in flight at a time, waking the window only when vanished files
+    /// are found.
     fn forget_vanished_pictures(&mut self, now: Instant) {
-        if now.duration_since(self.pictures_checked) < PICTURE_CHECK {
+        self.drain_vanished_pictures();
+        if self.picture_check_in_flight()
+            || now.duration_since(self.pictures_checked) < PICTURE_CHECK
+        {
             return;
         }
         self.pictures_checked = now;
-        for account in &mut self.accounts {
-            for pictures in [&mut account.avatars, &mut account.avatars_full] {
-                pictures.retain(|_, path| path.as_ref().is_none_or(|path| path.is_file()));
+        let mut batch = Vec::new();
+        for account in &self.accounts {
+            let mut entries = Vec::new();
+            for (full, pictures) in [(false, &account.avatars), (true, &account.avatars_full)] {
+                for (key, path) in pictures {
+                    if let Some(path) = path {
+                        entries.push((key.clone(), full, path.clone()));
+                    }
+                }
             }
+            if !entries.is_empty() {
+                batch.push((account.id.clone(), entries));
+            }
+        }
+        if batch.is_empty() {
+            return;
+        }
+        if self.picture_checker.is_none() {
+            self.picture_checker = PictureChecker::spawn(self.waker.clone());
+        }
+        let Some(checker) = self.picture_checker.as_mut() else {
+            return;
+        };
+        if checker.tx.send(batch).is_ok() {
+            checker.in_flight = Some(HashSet::new());
+        } else {
+            log::warn!("picture-check thread stopped unexpectedly");
+            self.picture_checker = None;
         }
     }
 
@@ -12151,7 +12362,7 @@ impl App {
         } else {
             self.scrolling.apply(ctx);
             self.route_scroll(ctx);
-            Self::paste_shift_insert(ctx);
+            self.paste_shift_insert(ctx);
             self.take_drops_and_pastes(ctx);
         }
         crate::ui::show(self, ui);
@@ -12172,8 +12383,10 @@ impl App {
         self.refresh_storage_stats(ctx);
         // The old colours, if a change is being revealed, go over everything.
         self.theme_transition.paint(ctx);
-        // Release the image caches of everything that scrolled away.
+        // Release the image caches of everything that scrolled away, and the
+        // frames of animations that stopped.
         crate::image_cache::sweep(ctx);
+        crate::animation::sweep(ctx);
         // Only fading info toasts animate. Errors wait for the reader.
         if self
             .toasts
@@ -12339,14 +12552,16 @@ impl App {
         self.mark_settings_dirty();
     }
 
-    /// Pastes the clipboard's text on Shift+Insert, as Linux applications do.
+    /// Pastes the clipboard on Shift+Insert, as Linux applications do.
     ///
     /// egui-winit turns only Ctrl/Cmd+V into a `Paste` event, but on Wayland
     /// espanso pastes clipboard-based expansions (non-ASCII text, long
     /// replacements) with Shift+Insert, so without this their trigger is
-    /// deleted and nothing appears.
-    fn paste_shift_insert(ctx: &egui::Context) {
-        if !ctx.text_edit_focused() {
+    /// deleted and nothing appears. An empty `Paste` is still emitted when an
+    /// open chat can stage a pasted picture or file.
+    fn paste_shift_insert(&self, ctx: &egui::Context) {
+        let can_stage = self.open_chat.is_some() && self.dialog.is_none();
+        if !ctx.text_edit_focused() && !can_stage {
             return;
         }
         let is_shift_insert = |event: &egui::Event| {
@@ -12367,7 +12582,7 @@ impl App {
         let text = if cfg!(test) {
             ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::new("fixture-clipboard-text")))
         } else {
-            clipboard_text()
+            self.clipboard_reader.text()
         };
         let text = text.filter(|text| !text.is_empty());
         // Replacing the key event where it is keeps the paste's place in the
@@ -12380,6 +12595,10 @@ impl App {
                 match &text {
                     Some(text) => {
                         *event = egui::Event::Paste(text.clone());
+                        true
+                    }
+                    None if can_stage => {
+                        *event = egui::Event::Paste(String::new());
                         true
                     }
                     None => false,
@@ -12829,6 +13048,34 @@ enum ClipboardPaste {
     },
 }
 
+/// Maximum encoded clipboard image payload read into memory (64 MiB).
+const CLIPBOARD_IMAGE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum HTML clipboard payload inspected for inline `data:image/` URIs.
+const CLIPBOARD_HTML_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum clipboard image dimension per side.
+const CLIPBOARD_IMAGE_MAX_SIDE: u32 = 16_384;
+/// Maximum decoded RGBA allocation for a clipboard image (256 MiB).
+const CLIPBOARD_IMAGE_MAX_ALLOC: u64 = 256 * 1024 * 1024;
+/// Maximum rasterized SVG side for `image/svg+xml` clipboard pastes.
+const CLIPBOARD_SVG_MAX_SIDE: u32 = 2048;
+
+/// Image MIME types probed in priority order: lossless/alpha first, then
+/// common browser and desktop formats.
+const CLIPBOARD_IMAGE_MIMES: &[&str] = &[
+    "image/png",
+    "image/webp",
+    "image/jpeg",
+    "image/jpg",
+    "image/gif",
+    "image/bmp",
+    "image/x-bmp",
+    "image/x-ms-bmp",
+    "image/x-MS-bmp",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+    "image/svg+xml",
+];
+
 #[derive(Clone, Default)]
 struct ClipboardReader {
     #[cfg(target_os = "linux")]
@@ -12836,16 +13083,54 @@ struct ClipboardReader {
 }
 
 impl ClipboardReader {
+    /// The clipboard's text, if it holds any. On Wayland it is read through
+    /// the window's own connection so text copied in ZapFastest never waits
+    /// on the thread asking for it (#1513).
+    fn text(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if let Some(clipboard) = &self.wayland {
+            return clipboard.load_text().ok();
+        }
+        clipboard_text()
+    }
+
     fn files(&self) -> Option<Vec<PathBuf>> {
         #[cfg(target_os = "linux")]
         if let Some(clipboard) = &self.wayland {
-            return match clipboard.load_bytes("text/uri-list") {
-                Ok(bytes) => native_clipboard_files(&bytes).ok(),
-                Err(error) => {
-                    log::debug!("native clipboard file list failed: {error}");
-                    None
+            let mut need_fallback = false;
+            for (mime, parse) in [
+                (
+                    "text/uri-list",
+                    native_clipboard_files as fn(&[u8]) -> Result<Vec<PathBuf>, String>,
+                ),
+                ("x-special/gnome-copied-files", native_gnome_copied_files),
+            ] {
+                match clipboard.load_bytes(mime) {
+                    Ok(bytes) => {
+                        if let Ok(paths) = parse(&bytes)
+                            && !paths.is_empty()
+                        {
+                            return Some(paths);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        need_fallback = true;
+                        break;
+                    }
+                    Err(error) => {
+                        need_fallback = true;
+                        log::debug!("native clipboard file list ({mime}) failed: {error}");
+                    }
                 }
-            };
+            }
+            if need_fallback
+                && let Some(paths) = wl_clipboard_files()
+                && !paths.is_empty()
+            {
+                return Some(paths);
+            }
+            return None;
         }
         clipboard_files()
     }
@@ -12853,16 +13138,187 @@ impl ClipboardReader {
     fn image(&self) -> Option<(usize, usize, Vec<u8>)> {
         #[cfg(target_os = "linux")]
         if let Some(clipboard) = &self.wayland {
-            return match clipboard.load_bytes("image/png") {
-                Ok(bytes) => native_clipboard_image(&bytes).ok(),
-                Err(error) => {
-                    log::debug!("native clipboard image failed: {error}");
-                    None
+            // winit checks offered MIME types in memory before doing any IPC,
+            // so probing non-offered formats costs nanoseconds.
+            for mime in CLIPBOARD_IMAGE_MIMES {
+                match clipboard.load_bytes(mime) {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        match decode_clipboard_image(&bytes, Some(mime)) {
+                            Ok(decoded) => return Some(decoded),
+                            Err(error) => {
+                                log::debug!("clipboard image ({mime}) decode failed: {error}");
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+                    Err(error) => {
+                        log::debug!("native clipboard image ({mime}) failed: {error}");
+                    }
                 }
-            };
+            }
+            // Some web pages (such as embedded data-URI thumbnails) copy HTML
+            // with an inline `data:image/...;base64,...` payload.
+            if let Ok(html) = clipboard.load_bytes("text/html")
+                && let Some(decoded) = extract_html_data_uri_image(&html)
+            {
+                return Some(decoded);
+            }
+            // Fall back to wl-clipboard-rs (ext/wlr-data-control) when winit's
+            // data device has no offer or a non-standard image/* MIME type.
+            match wl_clipboard_image() {
+                WlImageOutcome::Found(decoded) => return Some(decoded),
+                WlImageOutcome::Ours => return None,
+                WlImageOutcome::None => {}
+            }
         }
         clipboard_image()
     }
+}
+
+#[cfg(target_os = "linux")]
+enum WlImageOutcome {
+    Found((usize, usize, Vec<u8>)),
+    /// Selection belongs to this process's winit loop; never re-enter via a
+    /// second Wayland connection.
+    Ours,
+    None,
+}
+
+#[cfg(target_os = "linux")]
+fn read_wl_mime_capped(mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
+
+    const TIMEOUT_MS: libc::c_int = 2000;
+
+    let (mut pipe, _) = get_contents(
+        ClipboardType::Regular,
+        Seat::Unspecified,
+        MimeType::Specific(mime),
+    )
+    .ok()?;
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is owned by `pipe` for the duration of this function.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if bytes.len().saturating_add(read) > max_bytes {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to one valid `pollfd`.
+                let ready = unsafe { libc::poll(&mut pfd, 1, TIMEOUT_MS) };
+                if ready <= 0 {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn wl_clipboard_files() -> Option<Vec<PathBuf>> {
+    use wl_clipboard_rs::paste::{ClipboardType, Seat, get_mime_types};
+
+    let types = get_mime_types(ClipboardType::Regular, Seat::Unspecified).ok()?;
+    if crate::clipboard::is_ours(&types, std::process::id()) {
+        return None;
+    }
+    for (target, parse) in [
+        (
+            "text/uri-list",
+            native_clipboard_files as fn(&[u8]) -> Result<Vec<PathBuf>, String>,
+        ),
+        ("x-special/gnome-copied-files", native_gnome_copied_files),
+    ] {
+        let Some(mime) = types
+            .iter()
+            .find(|mime| mime_base(mime).eq_ignore_ascii_case(target))
+        else {
+            continue;
+        };
+        if let Some(bytes) = read_wl_mime_capped(mime, 1024 * 1024)
+            && let Ok(paths) = parse(&bytes)
+            && !paths.is_empty()
+        {
+            return Some(paths);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn wl_clipboard_image() -> WlImageOutcome {
+    use wl_clipboard_rs::paste::{ClipboardType, Seat, get_mime_types};
+
+    let Ok(types) = get_mime_types(ClipboardType::Regular, Seat::Unspecified) else {
+        return WlImageOutcome::None;
+    };
+    if crate::clipboard::is_ours(&types, std::process::id()) {
+        return WlImageOutcome::Ours;
+    }
+    for mime in preferred_image_mimes(&types) {
+        if let Some(bytes) = read_wl_mime_capped(&mime, CLIPBOARD_IMAGE_MAX_BYTES)
+            && let Ok(decoded) = decode_clipboard_image(&bytes, Some(&mime))
+        {
+            return WlImageOutcome::Found(decoded);
+        }
+    }
+    if let Some(html_mime) = types
+        .iter()
+        .find(|mime| mime_base(mime).eq_ignore_ascii_case("text/html"))
+        && let Some(bytes) = read_wl_mime_capped(html_mime, CLIPBOARD_HTML_MAX_BYTES)
+        && let Some(decoded) = extract_html_data_uri_image(&bytes)
+    {
+        return WlImageOutcome::Found(decoded);
+    }
+    WlImageOutcome::None
+}
+
+fn mime_base(mime: &str) -> &str {
+    mime.split(';').next().unwrap_or(mime).trim()
+}
+
+/// Orders offered `image/*` MIME types by preference: lossless/alpha first,
+/// then common web formats, then any remaining `image/*` types deterministically.
+#[cfg(any(target_os = "linux", test))]
+fn preferred_image_mimes(types: &HashSet<String>) -> Vec<String> {
+    let mut ordered: Vec<(usize, String)> = types
+        .iter()
+        .filter(|mime| mime_base(mime).to_ascii_lowercase().starts_with("image/"))
+        .map(|mime| {
+            let base = mime_base(mime);
+            let rank = CLIPBOARD_IMAGE_MIMES
+                .iter()
+                .position(|known| known.eq_ignore_ascii_case(base))
+                .unwrap_or(CLIPBOARD_IMAGE_MIMES.len());
+            (rank, mime.clone())
+        })
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ordered.into_iter().map(|(_, mime)| mime).collect()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -12873,7 +13329,7 @@ fn native_clipboard_files(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter_map(|line| {
-            let url = reqwest::Url::parse(line).ok()?;
+            let url = reqwest::Url::parse(line.trim()).ok()?;
             if url.host_str().is_some_and(|host| host != "localhost") {
                 return None;
             }
@@ -12883,15 +13339,182 @@ fn native_clipboard_files(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn native_gnome_copied_files(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "the clipboard's file list is not UTF-8".to_owned())?;
+    let mut lines = text.lines();
+    let Some(action) = lines.next().map(str::trim) else {
+        return Ok(Vec::new());
+    };
+    if action != "copy" && action != "cut" {
+        return Ok(Vec::new());
+    }
+    Ok(lines
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let url = reqwest::Url::parse(line.trim()).ok()?;
+            if url.host_str().is_some_and(|host| host != "localhost") {
+                return None;
+            }
+            url.to_file_path().ok()
+        })
+        .collect())
+}
+
+fn clipboard_image_format_from_mime(mime: &str) -> Option<image::ImageFormat> {
+    match mime_base(mime).to_ascii_lowercase().as_str() {
+        "image/png" | "image/x-png" => Some(image::ImageFormat::Png),
+        "image/webp" => Some(image::ImageFormat::WebP),
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => Some(image::ImageFormat::Jpeg),
+        "image/gif" => Some(image::ImageFormat::Gif),
+        "image/bmp" | "image/x-bmp" | "image/x-ms-bmp" => Some(image::ImageFormat::Bmp),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some(image::ImageFormat::Ico),
+        other => image::ImageFormat::from_mime_type(other),
+    }
+}
+
+fn looks_like_svg(bytes: &[u8], mime_hint: Option<&str>) -> bool {
+    if mime_hint.is_some_and(|mime| mime_base(mime).eq_ignore_ascii_case("image/svg+xml")) {
+        return true;
+    }
+    let head_len = bytes.len().min(512);
+    let Ok(head) = std::str::from_utf8(&bytes[..head_len]) else {
+        return false;
+    };
+    let trimmed = head.trim_start_matches('\u{feff}').trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg"))
+}
+
+fn decode_svg_clipboard_image(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    let options = resvg::usvg::Options::default();
+    let tree =
+        resvg::usvg::Tree::from_data(bytes, &options).map_err(|error| error.to_string())?;
+    let size = tree.size();
+    let (src_w, src_h) = (size.width(), size.height());
+    if !src_w.is_finite() || !src_h.is_finite() || src_w <= 0.0 || src_h <= 0.0 {
+        return Err("SVG has empty dimensions".to_owned());
+    }
+    let scale = (CLIPBOARD_SVG_MAX_SIDE as f32 / src_w.max(src_h)).min(1.0);
+    let width = ((src_w * scale).round() as u32).clamp(1, CLIPBOARD_SVG_MAX_SIDE);
+    let height = ((src_h * scale).round() as u32).clamp(1, CLIPBOARD_SVG_MAX_SIDE);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| "could not allocate SVG surface".to_owned())?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(width as f32 / src_w, height as f32 / src_h),
+        &mut pixmap.as_mut(),
+    );
+    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for pixel in pixmap.pixels() {
+        let color = pixel.demultiply();
+        rgba.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
+    }
+    Ok((width as usize, height as usize, rgba))
+}
+
+/// Decodes clipboard image bytes across PNG, WebP, JPEG, GIF, BMP, ICO, and SVG,
+/// auto-detecting the real format, applying EXIF orientation, and enforcing
+/// allocation bounds.
+fn decode_clipboard_image(
+    bytes: &[u8],
+    mime_hint: Option<&str>,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    use image::ImageDecoder;
+
+    if bytes.is_empty() {
+        return Err("clipboard image is empty".to_owned());
+    }
+    if bytes.len() > CLIPBOARD_IMAGE_MAX_BYTES {
+        return Err("clipboard image exceeds size limit".to_owned());
+    }
+    if looks_like_svg(bytes, mime_hint) {
+        return decode_svg_clipboard_image(bytes);
+    }
+
+    let mut limits = image::Limits::no_limits();
+    limits.max_image_width = Some(CLIPBOARD_IMAGE_MAX_SIDE);
+    limits.max_image_height = Some(CLIPBOARD_IMAGE_MAX_SIDE);
+    limits.max_alloc = Some(CLIPBOARD_IMAGE_MAX_ALLOC);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    if reader.format().is_none()
+        && let Some(format) = mime_hint.and_then(clipboard_image_format_from_mime)
+    {
+        reader.set_format(format);
+    }
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image =
+        image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
+    image.apply_orientation(orientation);
+    let rgba = image.into_rgba8();
+    if rgba.width() == 0 || rgba.height() == 0 {
+        return Err("clipboard image has zero dimension".to_owned());
+    }
+    Ok((rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
+}
+
+#[cfg(test)]
 fn native_clipboard_image(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
-    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .map_err(|error| error.to_string())?
-        .to_rgba8();
-    Ok((
-        image.width() as usize,
-        image.height() as usize,
-        image.into_raw(),
-    ))
+    decode_clipboard_image(bytes, None)
+}
+
+/// Extracts and decodes an inline `data:image/...;base64,...` image embedded in
+/// HTML clipboard content (common for web thumbnails when no raster MIME is
+/// offered). Never performs network requests or reads local `file://` paths.
+fn extract_html_data_uri_image(html_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    use base64::Engine;
+
+    if html_bytes.is_empty() || html_bytes.len() > CLIPBOARD_HTML_MAX_BYTES {
+        return None;
+    }
+    let html = String::from_utf8_lossy(html_bytes);
+    let lower = html.to_ascii_lowercase();
+    let mut offset = 0;
+    let mut attempts = 0;
+    while let Some(pos) = lower[offset..].find("data:image/") {
+        attempts += 1;
+        if attempts > 8 {
+            break;
+        }
+        let start = offset + pos;
+        let rest = &html[start..];
+        let end = rest
+            .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ')'))
+            .unwrap_or(rest.len());
+        let uri = &rest[..end];
+        offset = start + end.max(1);
+
+        let Some((header, payload)) = uri.split_once(',') else {
+            continue;
+        };
+        let header_lower = header.to_ascii_lowercase();
+        if !header_lower.contains(";base64") {
+            continue;
+        }
+        let mime = header
+            .strip_prefix("data:")
+            .or_else(|| header.get(5..))
+            .map(mime_base);
+        let cleaned: String = payload
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&cleaned)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
+            .ok()?;
+        if let Ok(image) = decode_clipboard_image(&decoded_bytes, mime) {
+            return Some(image);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -12914,6 +13537,79 @@ mod native_clipboard_tests {
     }
 
     #[test]
+    fn clipboard_decoder_supports_webp_jpeg_gif_bmp_and_svg() {
+        let pixels = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        let rgba = image::RgbaImage::from_raw(2, 1, pixels.clone()).unwrap();
+        let rgb = image::DynamicImage::ImageRgba8(rgba.clone()).to_rgb8();
+
+        for (format, mime) in [
+            (image::ImageFormat::WebP, "image/webp"),
+            (image::ImageFormat::Gif, "image/gif"),
+            (image::ImageFormat::Bmp, "image/bmp"),
+        ] {
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            rgba.write_to(&mut encoded, format).unwrap();
+            let (w, h, out) = decode_clipboard_image(encoded.get_ref(), Some(mime)).unwrap();
+            assert_eq!((w, h), (2, 1), "{mime}");
+            assert_eq!(out.len(), 8, "{mime}");
+        }
+
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        rgb.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let (w, h, out) = decode_clipboard_image(jpeg.get_ref(), Some("image/jpeg")).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out.len(), 8);
+        // Mislabeled MIME still decodes via magic-byte sniffing.
+        assert!(decode_clipboard_image(jpeg.get_ref(), Some("image/png")).is_ok());
+
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2" fill="red"/></svg>"#;
+        let (w, h, out) = decode_clipboard_image(svg, Some("image/svg+xml")).unwrap();
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(&out[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn html_data_uri_image_extracts_inline_web_images_only() {
+        use base64::Engine;
+
+        let rgba = image::RgbaImage::from_raw(1, 1, vec![12, 34, 56, 255]).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        rgba.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png.get_ref());
+        let html = format!(r#"<html><body><img src="data:image/png;base64,{b64}"></body></html>"#);
+        let (w, h, pixels) = extract_html_data_uri_image(html.as_bytes()).unwrap();
+        assert_eq!((w, h, pixels), (1, 1, vec![12, 34, 56, 255]));
+
+        // Remote or local file URLs in HTML are never fetched or opened.
+        assert!(extract_html_data_uri_image(br#"<img src="https://example.org/a.png">"#).is_none());
+        assert!(extract_html_data_uri_image(br#"<img src="file:///etc/passwd">"#).is_none());
+    }
+
+    #[test]
+    fn preferred_image_mimes_ranks_lossless_and_web_formats_before_unknown() {
+        let offered: HashSet<String> = [
+            "text/plain",
+            "text/html",
+            "image/x-custom",
+            "image/jpeg",
+            "image/webp;charset=binary",
+            "image/png",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            preferred_image_mimes(&offered),
+            vec![
+                "image/png",
+                "image/webp;charset=binary",
+                "image/jpeg",
+                "image/x-custom",
+            ]
+        );
+    }
+
+    #[test]
     fn native_file_uris_decode_escaped_names_and_keep_file_precedence() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("clipboard photo ✓.png");
@@ -12927,8 +13623,14 @@ mod native_clipboard_tests {
             || panic!("a copied file must win over its offered icon"),
         )
         .unwrap();
-        assert!(matches!(contents, ClipboardPaste::Files(paths) if paths == [path]));
+        assert!(matches!(contents, ClipboardPaste::Files(paths) if paths == [path.clone()]));
         assert!(native_clipboard_files(b"\xff").is_err());
+
+        let gnome = format!("copy\n{uri}\n");
+        assert_eq!(
+            native_gnome_copied_files(gnome.as_bytes()).unwrap(),
+            vec![path]
+        );
     }
 }
 
@@ -12975,11 +13677,18 @@ fn clipboard_files() -> Option<Vec<PathBuf>> {
 /// Clipboard image as width, height, and straight-alpha RGBA.
 fn clipboard_image() -> Option<(usize, usize, Vec<u8>)> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
-    let image = clipboard.get_image().ok()?;
-    if image.width == 0 || image.height == 0 {
-        return None;
+    if let Ok(image) = clipboard.get_image()
+        && image.width > 0
+        && image.height > 0
+    {
+        return Some((image.width, image.height, image.bytes.into_owned()));
     }
-    Some((image.width, image.height, image.bytes.into_owned()))
+    if let Ok(html) = clipboard.get().html()
+        && let Some(decoded) = extract_html_data_uri_image(html.as_bytes())
+    {
+        return Some(decoded);
+    }
+    None
 }
 
 /// Writes decoded straight-alpha RGBA image bytes to the system clipboard.
@@ -13276,11 +13985,12 @@ mod tests {
         let mut app = app();
         let (backend, mut commands) = crate::backend::Backend::recording();
         app.backend = backend;
-        let operation = crate::undo::Operation::DeleteMessage {
+        let operation = crate::undo::Operation::ArchiveChat {
             chat: "fixture".into(),
-            id: "synthetic".into(),
+            before: false,
+            after: true,
         };
-        app.schedule_undo(operation.clone(), "Deletion scheduled");
+        app.schedule_undo(operation.clone(), "Archive scheduled");
         assert!(commands.try_recv().is_err());
         let token = app.toasts.last().unwrap().undo.unwrap();
         app.undo_toast(token);
@@ -13289,12 +13999,12 @@ mod tests {
             &egui::Context::default(),
         );
         assert!(commands.try_recv().is_err());
-        app.schedule_undo(operation, "Deletion scheduled");
+        app.schedule_undo(operation, "Archive scheduled");
         let now = std::time::Instant::now() + crate::undo::GRACE;
         app.flush_undo(now, &egui::Context::default());
         assert!(matches!(
             commands.try_recv().unwrap(),
-            crate::backend::Command::DeleteLocal { .. }
+            crate::backend::Command::SetArchived(chat, true) if chat == "fixture"
         ));
         app.flush_undo(now, &egui::Context::default());
         assert!(commands.try_recv().is_err());
@@ -16152,12 +16862,19 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let start = app.pictures_checked;
         app.forget_vanished_pictures(start + PICTURE_CHECK / 2);
+        assert!(!app.picture_check_in_flight());
         assert_eq!(
             app.avatar(group),
             Some(path.clone()),
             "lookups never touch the disk; only the periodic check does"
         );
         app.forget_vanished_pictures(start + PICTURE_CHECK);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.picture_check_in_flight() {
+            assert!(Instant::now() < deadline, "picture check never finished");
+            std::thread::sleep(Duration::from_millis(5));
+            app.forget_vanished_pictures(start + PICTURE_CHECK);
+        }
         assert_eq!(app.avatar(group), None);
         assert_eq!(app.avatar_full(group), None);
         for full in [false, true] {
@@ -16966,6 +17683,44 @@ mod tests {
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("composer-text")));
         clipboard_frame(&mut app, &ctx, vec![], false);
         (app, ctx)
+    }
+
+    #[test]
+    fn shift_insert_stages_an_image_when_clipboard_has_no_text() {
+        let (mut app, ctx) = clipboard_app();
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("fixture-clipboard-image"),
+                (2usize, 2usize, vec![200u8; 16]),
+            );
+        });
+        let shift_insert = egui::Event::Key {
+            key: egui::Key::Insert,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![shift_insert],
+                ..Default::default()
+            },
+            |ui| {
+                app.paste_shift_insert(ui.ctx());
+                app.take_drops_and_pastes(ui.ctx());
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.pending.len(), 1);
+        assert!(matches!(
+            app.pending[0],
+            Pending::Picture {
+                width: 2,
+                height: 2,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -20966,11 +21721,14 @@ mod tests {
         }
     }
 
-    /// Deleting for me hides the row at once, keeps history from bringing it
-    /// back while pending, and an undo restores it in chat order.
+    /// Deleting for me hides the row at once, dispatches `DeleteLocal`
+    /// immediately without a scheduling toast, and keeps history merges from
+    /// bringing it back while pending.
     #[test]
-    fn delete_for_me_hides_at_once_and_undo_restores_in_order() {
+    fn delete_for_me_hides_and_dispatches_at_once_without_scheduling_toast() {
         let mut app = app();
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        app.backend = backend;
         let chat = "fixture@s.whatsapp.net";
         let rows = || {
             vec![
@@ -20991,17 +21749,17 @@ mod tests {
             &egui::Context::default(),
         );
         assert!(app.conversations[chat].message("gone").is_none());
+        assert!(
+            app.toasts.is_empty(),
+            "delete for me must not show a scheduling toast"
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::DeleteLocal { chat: target, id })
+                if target == chat && id == "gone"
+        ));
         app.conversations.get_mut(chat).unwrap().merge(rows(), true);
         assert!(app.conversations[chat].message("gone").is_none());
-        let token = app.toasts.last().unwrap().undo.unwrap();
-        app.undo_toast(token);
-        let ids: Vec<_> = app.conversations[chat]
-            .messages
-            .iter()
-            .map(|row| row.id.as_str())
-            .collect();
-        assert_eq!(ids, ["first", "gone", "last"]);
-        assert!(app.conversations[chat].deleting.is_empty());
     }
 
     /// D2: a message waiting for a rate-limit cooldown stays at the bottom,

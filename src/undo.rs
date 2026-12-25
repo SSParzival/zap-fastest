@@ -8,10 +8,6 @@ pub const GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Operation {
-    DeleteMessage {
-        chat: ChatId,
-        id: String,
-    },
     ArchiveChat {
         chat: ChatId,
         before: bool,
@@ -22,11 +18,7 @@ pub enum Operation {
 impl Operation {
     fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::DeleteMessage { chat: a, id: x }, Self::DeleteMessage { chat: b, id: y }) => {
-                a == b && x == y
-            }
             (Self::ArchiveChat { chat: a, .. }, Self::ArchiveChat { chat: b, .. }) => a == b,
-            _ => false,
         }
     }
 }
@@ -121,9 +113,10 @@ mod tests {
     fn cancellation_and_expiry_are_account_bound_and_send_each_request_once() {
         let now = Instant::now();
         let mut queue = Queue::default();
-        let operation = Operation::DeleteMessage {
+        let operation = Operation::ArchiveChat {
             chat: "same-chat".into(),
-            id: "same-message".into(),
+            before: false,
+            after: true,
         };
         let (first, _) = queue.schedule(AccountId("1".into()), operation.clone(), now);
         queue.schedule(AccountId("2".into()), operation, now);

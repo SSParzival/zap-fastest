@@ -26,6 +26,9 @@ const DECODE_WIDTHS: [u32; 5] = [96, 128, 192, 256, MAX_WIDTH];
 const MAX_FRAMES: usize = 150;
 /// Time an unseen animation remains decoded.
 const IDLE: Duration = Duration::from_secs(20);
+/// Time a stopped animation keeps every frame before it goes back to its
+/// poster, so a pointer that comes right back finds it ready to play.
+const LINGER: Duration = Duration::from_secs(5);
 /// Maximum concurrent decoders.
 const MAX_DECODERS: usize = 2;
 /// How long a decoder holds its slot. One still running after this, stuck
@@ -74,6 +77,8 @@ struct Playing {
     total: Duration,
     started: Instant,
     last_drawn: Instant,
+    /// When it was last drawn playing.
+    last_played: Instant,
     animating: bool,
     /// The last pass that drew it playing. A paused draw of the same file in
     /// another place, such as a chat bubble behind the sticker viewer, must
@@ -253,11 +258,13 @@ pub fn frame(ui: &egui::Ui, path: &Path, rect: egui::Rect, animate: bool) -> Fra
                         (ctx.load_texture(name, image, TextureOptions::LINEAR), delay)
                     })
                     .collect();
+                let now = Instant::now();
                 Entry::Ready(Playing {
                     frames,
                     total: total.max(Duration::from_millis(50)),
-                    started: Instant::now(),
-                    last_drawn: Instant::now(),
+                    started: now,
+                    last_drawn: now,
+                    last_played: now,
                     animating: false,
                     played_in: 0,
                     complete,
@@ -340,6 +347,7 @@ pub fn frame(ui: &egui::Ui, path: &Path, rect: egui::Rect, animate: bool) -> Fra
                 return Frame::Ready(playing.frames[0].0.clone());
             }
             playing.played_in = pass;
+            playing.last_played = now;
             if !playing.complete {
                 // Keep showing the poster while the other frames decode.
                 if !playing.upgrading {
@@ -400,6 +408,45 @@ pub fn frame(ui: &egui::Ui, path: &Path, rect: egui::Rect, animate: bool) -> Fra
     }
 }
 
+impl Playing {
+    /// Keeps only the poster. The next play decodes the other frames again.
+    fn keep_poster(&mut self) {
+        self.total = self.frames[0].1;
+        self.frames.truncate(1);
+        self.complete = false;
+        self.upgrading = false;
+        self.animating = false;
+    }
+}
+
+/// Takes animations that stopped playing a few seconds ago back to their
+/// poster, freeing the remaining frames while keeping the first frame visible.
+/// Called once per frame; asks for another when the next one is due.
+pub fn sweep(ctx: &egui::Context) {
+    let now = Instant::now();
+    let cache = cache(ctx);
+    let mut animations = cache.0.lock().unwrap_or_else(|p| p.into_inner());
+    let mut next: Option<Duration> = None;
+    for entry in animations.entries.values_mut() {
+        let Entry::Ready(playing) = entry else {
+            continue;
+        };
+        if !playing.complete || playing.frames.len() < 2 {
+            continue;
+        }
+        let left = LINGER.saturating_sub(now.duration_since(playing.last_played));
+        if left.is_zero() {
+            playing.keep_poster();
+        } else {
+            next = Some(next.map_or(left, |next| next.min(left)));
+        }
+    }
+    drop(animations);
+    if let Some(left) = next {
+        ctx.request_repaint_after(left);
+    }
+}
+
 /// Drop textures and decoded deliveries after a frame that no longer draws them.
 /// This also runs when no animation is visible, so closing the last preview does
 /// not leave its GPU frames waiting for another sticker to trigger a sweep.
@@ -430,6 +477,7 @@ pub fn restart(ctx: &egui::Context, path: &Path) {
     let cache = cache(ctx);
     let mut animations = cache.0.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(Entry::Ready(playing)) = animations.entries.get_mut(path) {
+        playing.last_played = Instant::now();
         playing.animating = false;
     }
 }
@@ -826,10 +874,7 @@ fn enforce_budget(animations: &mut Animations, path: &Path, now: Instant) {
         match animations.entries.get_mut(&victim) {
             Some(Entry::Ready(playing)) if !idle && playing.frames.len() > 1 => {
                 resident -= playing.frames.len() - 1;
-                playing.frames.truncate(1);
-                playing.complete = false;
-                playing.upgrading = false;
-                playing.animating = false;
+                playing.keep_poster();
             }
             Some(Entry::Ready(playing)) => {
                 resident -= playing.frames.len();
@@ -1278,6 +1323,7 @@ mod tests {
                 total: Duration::from_secs(1),
                 started: Instant::now(),
                 last_drawn: Instant::now(),
+                last_played: Instant::now(),
                 animating: false,
                 played_in: 0,
                 complete: true,
@@ -1355,6 +1401,7 @@ mod tests {
                     // would land halfway through the second frame.
                     started: Instant::now() - Duration::from_secs(90),
                     last_drawn: Instant::now(),
+                    last_played: Instant::now(),
                     animating: false,
                     played_in: 0,
                     complete: true,
@@ -1431,6 +1478,7 @@ mod tests {
                     // A visible animation whose last draw was long ago: with
                     // event-driven repaints it can go this long without a frame.
                     last_drawn: Instant::now() - IDLE - Duration::from_secs(10),
+                    last_played: Instant::now(),
                     animating: false,
                     played_in: 0,
                     complete: true,
@@ -1495,6 +1543,7 @@ mod tests {
                     total: Duration::from_secs(120),
                     started: Instant::now(),
                     last_drawn: Instant::now() - IDLE - Duration::from_secs(10),
+                    last_played: Instant::now(),
                     animating: false,
                     played_in: 0,
                     complete: true,
@@ -1513,6 +1562,7 @@ mod tests {
                     total: Duration::from_secs(120),
                     started: Instant::now(),
                     last_drawn: Instant::now(),
+                    last_played: Instant::now(),
                     animating: false,
                     played_in: 0,
                     complete: true,
@@ -1618,6 +1668,7 @@ mod tests {
                     total: Duration::from_secs(10),
                     started: Instant::now(),
                     last_drawn: Instant::now() - Duration::from_secs(1),
+                    last_played: Instant::now(),
                     animating: false,
                     played_in: 0,
                     complete: true,
@@ -1669,6 +1720,61 @@ mod tests {
         };
         assert_eq!(old.frames.len(), 1);
         assert!(!old.complete, "it decodes again when it next plays");
+    }
+
+    #[test]
+    fn stopped_animations_return_to_their_poster_after_linger() {
+        let ctx = egui::Context::default();
+        let stopped = PathBuf::from("stopped.webp");
+        let recent = PathBuf::from("recent.webp");
+        let played = |name: &str, last_played: Instant| {
+            let frames = [egui::Color32::WHITE, egui::Color32::BLACK]
+                .into_iter()
+                .enumerate()
+                .map(|(index, color)| {
+                    (
+                        ctx.load_texture(
+                            format!("{name}-frame-{index}"),
+                            ColorImage::new([1, 1], vec![color]),
+                            TextureOptions::LINEAR,
+                        ),
+                        Duration::from_millis(50),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Entry::Ready(Playing {
+                frames,
+                total: Duration::from_millis(100),
+                started: last_played,
+                last_drawn: Instant::now(),
+                last_played,
+                animating: false,
+                played_in: 0,
+                complete: true,
+                upgrading: false,
+            })
+        };
+        let store = cache(&ctx);
+        {
+            let mut animations = store.0.lock().expect("animation cache");
+            animations
+                .entries
+                .insert(stopped.clone(), played("stopped", Instant::now() - LINGER));
+            animations
+                .entries
+                .insert(recent.clone(), played("recent", Instant::now()));
+        }
+        sweep(&ctx);
+        let animations = store.0.lock().expect("animation cache");
+        let Some(Entry::Ready(poster)) = animations.entries.get(&stopped) else {
+            panic!("the stopped animation lost its poster");
+        };
+        assert_eq!(poster.frames.len(), 1);
+        assert!(!poster.complete, "the next play decodes the frames again");
+        let Some(Entry::Ready(kept)) = animations.entries.get(&recent) else {
+            panic!("the recent animation went");
+        };
+        assert_eq!(kept.frames.len(), 2, "one that just played keeps them");
     }
 
     /// WhatsApp stickers can carry their EXIF metadata ahead of the animation.
@@ -1903,6 +2009,7 @@ mod tests {
                         total: Duration::from_secs(120),
                         started: Instant::now(),
                         last_drawn: Instant::now() - IDLE - Duration::from_secs(10),
+                        last_played: Instant::now(),
                         animating: false,
                         played_in: 0,
                         complete: true,

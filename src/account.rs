@@ -91,6 +91,8 @@ pub struct Account {
     pub search: String,
     pub search_selected: Option<ChatId>,
     pub search_hits: Vec<Message>,
+    /// Cached chat titles while the forward picker is open.
+    pub forward_titles: std::cell::RefCell<HashMap<ChatId, String>>,
     pub typing: HashMap<ChatId, Vec<(String, Instant)>>,
     pub presence: HashMap<String, crate::app::Presence>,
     pub account_receipts_off: bool,
@@ -247,6 +249,7 @@ impl Account {
             search: String::new(),
             search_selected: None,
             search_hits: Vec::new(),
+            forward_titles: std::cell::RefCell::default(),
             typing: HashMap::new(),
             presence: HashMap::new(),
             account_receipts_off: false,

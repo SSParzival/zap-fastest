@@ -28,12 +28,18 @@ pub(crate) fn preview(width: usize, height: usize, rgba: &[u8]) -> Option<egui::
                 .to_array();
         }
     }
-    let picture = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, &*pixels)?;
     let scale = (PREVIEW_SIDE as f32 / width.max(height) as f32).min(1.0);
     let (w, h) = (
         ((width as f32 * scale) as u32).max(1),
         ((height as f32 * scale) as u32).max(1),
     );
+    if w == width && h == height {
+        return Some(egui::ColorImage::from_rgba_premultiplied(
+            [w as usize, h as usize],
+            &pixels,
+        ));
+    }
+    let picture = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, &*pixels)?;
     let small = image::imageops::resize(&picture, w, h, image::imageops::FilterType::Triangle);
     Some(egui::ColorImage::from_rgba_premultiplied(
         [w as usize, h as usize],

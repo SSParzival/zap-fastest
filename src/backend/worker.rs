@@ -14680,6 +14680,18 @@ async fn download_avatar(
             .await
             .map_err(|error| error.to_string())?;
     }
+    // Skip rewriting identical bytes so unchanged revalidations avoid disk
+    // churn and keep the file timestamp fresh.
+    if tokio::fs::read(&path).await.ok().as_deref() == Some(bytes.as_slice()) {
+        let touch = path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(file) = std::fs::File::options().write(true).open(&touch) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        })
+        .await;
+        return Ok(path);
+    }
     tokio::fs::write(&path, &bytes)
         .await
         .map_err(|error| error.to_string())?;

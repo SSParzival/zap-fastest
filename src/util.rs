@@ -642,30 +642,100 @@ pub fn initials(name: &str) -> String {
 
 /// Formats a phone number with a plus sign and country-appropriate grouping.
 pub fn phone(digits: &str) -> String {
-    let digits: String = digits.chars().filter(char::is_ascii_digit).collect();
+    formatted_phone(digits).to_string()
+}
+
+/// Whether a phone chat without a name matches `needle` (a search key) by its
+/// displayed number. Keeps the formatted title's `+` and word-prefix rules
+/// while caching the formatting, so a phone search does not parse every
+/// number every frame.
+pub fn phone_title_matches(digits: &str, needle: &str) -> bool {
+    if digits.contains(needle) || needle == "+" {
+        return true;
+    }
+    if !needle
+        .chars()
+        .all(|c| c.is_ascii_digit() || c.is_whitespace() || c.is_ascii_punctuation())
+    {
+        return false;
+    }
+    search_matches(&formatted_phone(digits), needle)
+}
+
+/// The formatted number, remembered in a bounded FIFO cache so repeated
+/// chat-list and picker renders do not re-parse libphonenumber metadata.
+fn formatted_phone(input: &str) -> std::sync::Arc<str> {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+    const E164_MAX_DIGITS: usize = 15;
+    const CACHED_NUMBERS: usize = 16_384;
+    struct Cache {
+        map: HashMap<Arc<str>, Arc<str>>,
+        order: VecDeque<Arc<str>>,
+    }
+    static FORMATTED: LazyLock<Mutex<Cache>> = LazyLock::new(|| {
+        Mutex::new(Cache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    });
+    let cleaned;
+    let digits = if !input.is_empty() && input.bytes().all(|b| b.is_ascii_digit()) {
+        input
+    } else {
+        cleaned = input
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>();
+        cleaned.as_str()
+    };
     if digits.is_empty() {
-        return String::new();
+        return Arc::from("");
     }
-    if let Some(formatted) = brazilian_phone(&digits).or_else(|| french_phone(&digits)) {
-        return formatted;
+    if digits.len() > E164_MAX_DIGITS {
+        return Arc::from(format!("+{digits}"));
     }
-    let international = format!("+{digits}");
-    phonenumber::parse(None, &international)
-        .ok()
-        .map(|number| {
-            number
-                .format()
-                .mode(phonenumber::Mode::International)
-                .to_string()
-        })
-        // Unknown or malformed numbers remain legible with every digit intact.
-        .filter(|formatted| {
-            formatted
-                .chars()
-                .filter(char::is_ascii_digit)
-                .eq(digits.chars())
-        })
-        .unwrap_or(international)
+    let cache = || FORMATTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = cache().map.get(digits) {
+        return Arc::clone(known);
+    }
+    let formatted: Arc<str> = Arc::from(
+        brazilian_phone(digits)
+            .or_else(|| french_phone(digits))
+            .unwrap_or_else(|| {
+                let international = format!("+{digits}");
+                phonenumber::parse(None, &international)
+                    .ok()
+                    .map(|number| {
+                        number
+                            .format()
+                            .mode(phonenumber::Mode::International)
+                            .to_string()
+                    })
+                    // Unknown or malformed numbers remain legible with every digit intact.
+                    .filter(|formatted| {
+                        formatted
+                            .chars()
+                            .filter(char::is_ascii_digit)
+                            .eq(digits.chars())
+                    })
+                    .unwrap_or(international)
+            }),
+    );
+    let mut cache = cache();
+    if let Some(known) = cache.map.get(digits) {
+        return Arc::clone(known);
+    }
+    if cache.map.len() >= CACHED_NUMBERS
+        && let Some(old) = cache.order.pop_front()
+    {
+        cache.map.remove(&old);
+    }
+    let key: Arc<str> = Arc::from(digits);
+    cache.order.push_back(Arc::clone(&key));
+    cache.map.insert(key, Arc::clone(&formatted));
+    formatted
 }
 
 /// Formats Brazil's `+55` numbers as `(DDD) XXXX-XXXX` or `(DDD) XXXXX-XXXX`.

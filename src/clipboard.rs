@@ -23,7 +23,7 @@ const WINIT_SELECTION_PREFIX: &str = "application/x-winit-selection;pid=";
 ///
 /// Winit appends the display pointer after the pid, so only the start of the
 /// type identifies the process.
-fn ours(types: &std::collections::HashSet<String>, pid: u32) -> bool {
+pub(crate) fn is_ours(types: &std::collections::HashSet<String>, pid: u32) -> bool {
     let marker = format!("{WINIT_SELECTION_PREFIX}{pid};");
     types.iter().any(|mime| mime.starts_with(&marker))
 }
@@ -60,7 +60,7 @@ fn hand_off(clipboard: winit::platform::wayland::Clipboard, pid: u32) {
             return;
         }
     };
-    if !ours(&types, pid) {
+    if !is_ours(&types, pid) {
         return;
     }
 
@@ -100,7 +100,7 @@ mod tests {
             "text/plain",
             "application/x-winit-selection;pid=42;display=7f6d6e1a0c80",
         ]);
-        assert!(ours(&offered, 42));
+        assert!(is_ours(&offered, 42));
     }
 
     #[test]
@@ -109,12 +109,12 @@ mod tests {
             "text/plain",
             "application/x-winit-selection;pid=7;display=7f6d6e1a0c80",
         ]);
-        assert!(!ours(&offered, 42));
+        assert!(!is_ours(&offered, 42));
     }
 
     #[test]
     fn an_ordinary_selection_is_not_ours() {
-        assert!(!ours(
+        assert!(!is_ours(
             &types(&["text/plain", "text/plain;charset=utf-8"]),
             42
         ));

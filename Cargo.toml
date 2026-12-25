@@ -59,8 +59,8 @@ egui_extras = { version = "0.36", features = ["file", "image", "svg", "webp", "g
 # Reads the colour emoji font's bitmaps for the demo tour's GIF fixtures. Keep
 # skrifa aligned with epaint to avoid compiling two versions.
 skrifa = "0.44"
-# Decodes JPEG, PNG, WebP, and GIF images.
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+# Decodes JPEG, PNG, WebP, GIF, BMP, and ICO images (including clipboard pastes).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "ico"] }
 # WhatsApp Web protocol: pairing, encryption, history sync, and media. Includes
 # interleaved video FEC (#1789), video timed from capture (#1790), native relay
 # RTC alignment (#1847), caller-supplied dialer routing (#1849), two pulled

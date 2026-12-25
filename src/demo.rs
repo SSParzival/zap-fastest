@@ -11144,16 +11144,10 @@ mod tests {
                     3,
                     "rows leave the view but stay pending for WhatsApp acknowledgement"
                 );
-            }
-            if !for_everyone {
                 assert!(
-                    !std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
-                        command,
-                        crate::backend::Command::DeleteLocal { .. }
-                    )),
-                    "delete-for-me waits for the undo deadline"
+                    app.toasts.is_empty(),
+                    "delete-for-me must not show a scheduling toast"
                 );
-                app.expire_undo_for_test(&ctx);
             }
             let requested: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
                 .filter_map(|command| match command {
@@ -11538,13 +11532,9 @@ mod tests {
                     "wait for backend-confirmed local deletion"
                 );
                 assert!(
-                    !std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
-                        command,
-                        crate::backend::Command::DeleteLocal { .. }
-                    )),
-                    "delete-for-me waits for the undo deadline"
+                    app.toasts.is_empty(),
+                    "delete-for-me must not show a scheduling toast"
                 );
-                app.expire_undo_for_test(&ctx);
                 assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(command,
                     crate::backend::Command::DeleteLocal { chat: target, id } if target == chat && id == "local-menu"
                 )));
@@ -12722,13 +12712,9 @@ mod tests {
                     "{page}: the message leaves the view and waits for sync acceptance"
                 );
                 assert!(
-                    !std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
-                        command,
-                        crate::backend::Command::DeleteLocal { .. }
-                    )),
-                    "delete-for-me waits for the undo deadline"
+                    app.toasts.is_empty(),
+                    "{page}: delete-for-me must not show a scheduling toast"
                 );
-                app.expire_undo_for_test(&ctx);
                 assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(
                     |command| matches!(command, crate::backend::Command::DeleteLocal { chat, id }
                         if chat == SAMPLES[0].id && id == message)
@@ -12800,13 +12786,9 @@ mod tests {
                     "{page}: the message waits hidden in its own chat"
                 );
                 assert!(
-                    !std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
-                        command,
-                        crate::backend::Command::DeleteLocal { .. }
-                    )),
-                    "delete-for-me waits for the undo deadline"
+                    app.toasts.is_empty(),
+                    "{page}: delete-for-me must not show a scheduling toast"
                 );
-                app.expire_undo_for_test(&ctx);
                 assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(
                     |command| matches!(command, crate::backend::Command::DeleteLocal { chat, id }
                         if chat == own_chat && id == message)
